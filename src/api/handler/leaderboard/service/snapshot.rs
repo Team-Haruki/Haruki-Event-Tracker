@@ -28,6 +28,9 @@ pub(super) struct SnapshotBuildRequest {
     pub(super) at: Option<i64>,
     pub(super) cache_prefix: &'static str,
     pub(super) audience: ApiAudience,
+    /// Read the profile columns for a cloud snapshot too (the web always
+    /// does). Cached apart from the name-only snapshot of the same ranks.
+    pub(super) include_profile: bool,
     /// A cut the caller already read other data at (see
     /// [`resolve_user_rank`]); resolved here when `None`.
     pub(super) cut: Option<RankSnapshotCut>,
@@ -48,6 +51,7 @@ pub(super) async fn build_rank_snapshots_response(
         at,
         cache_prefix,
         audience,
+        include_profile,
         cut,
     } = request;
     let end_time = at.unwrap_or_else(|| chrono::Utc::now().timestamp());
@@ -81,8 +85,21 @@ pub(super) async fn build_rank_snapshots_response(
         Some(character_id) => format!("wb:{character_id}"),
         None => "total".to_owned(),
     };
+    // Cloud consumers read only the name off a snapshot row
+    // (`cloud::cloud_info_from_item`) unless they asked for the profile; the
+    // web keeps the profile.
+    let projection = match audience {
+        ApiAudience::Cloud if !include_profile => UserProjection::NameOnly,
+        ApiAudience::Cloud | ApiAudience::Web => UserProjection::Profile,
+    };
+    // The key gains a part only for the cloud-with-profile snapshot, so every
+    // existing entry keeps its key.
+    let profile_part = match (audience, projection) {
+        (ApiAudience::Cloud, UserProjection::Profile) => ":profile=v1",
+        _ => "",
+    };
     let suffix = format!(
-        "{cache_prefix}:{scope}:snapshots:ranks={}:adj={include_adjacent}:metrics={include_metrics}:interval={interval}:at={at:?}:cut={:?}:{}",
+        "{cache_prefix}:{scope}:snapshots:ranks={}:adj={include_adjacent}:metrics={include_metrics}:interval={interval}:at={at:?}:cut={:?}:{}{profile_part}",
         join_ranks(&ranks),
         cut.as_of_time_id,
         if include_metrics {
@@ -95,12 +112,6 @@ pub(super) async fn build_rank_snapshots_response(
     let fetch = async {
         let mode =
             prepare_audience_user_id_mode(&state, &engine, region, event_id, audience).await?;
-        // Cloud consumers read only the name off a snapshot row
-        // (`cloud::cloud_info_from_item`); the web keeps the profile.
-        let projection = match audience {
-            ApiAudience::Cloud => UserProjection::NameOnly,
-            ApiAudience::Web => UserProjection::Profile,
-        };
         let current = fetch_snapshot_items(
             &engine,
             event_id,

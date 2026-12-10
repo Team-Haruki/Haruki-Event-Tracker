@@ -559,6 +559,7 @@ mod tests {
             record_start_at: None,
             speed_window: None,
             character_id: None,
+            profile: None,
         }
     }
 }
