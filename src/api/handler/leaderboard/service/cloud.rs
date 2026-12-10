@@ -119,10 +119,10 @@ pub(crate) async fn cloud_query_for_scope(
         ranks,
         previous: first
             .and_then(|item| item.previous.as_ref())
-            .and_then(cloud_info_from_item),
+            .and_then(|item| cloud_info_for_row(item, None, include_profile)),
         next: first
             .and_then(|item| item.next.as_ref())
-            .and_then(cloud_info_from_item),
+            .and_then(|item| cloud_info_for_row(item, None, include_profile)),
     }))
 }
 
@@ -299,15 +299,8 @@ fn cloud_infos_from_snapshots(
     let mut out = Vec::with_capacity(snapshots.items.len());
     for item in &snapshots.items {
         if let Some(current) = item.current.as_ref()
-            && let Some(mut info) =
-                cloud_info_from_item_with_metrics(current, item.metrics.as_ref())
+            && let Some(info) = cloud_info_for_row(current, item.metrics.as_ref(), include_profile)
         {
-            if include_profile {
-                info.profile = current
-                    .user_data
-                    .as_ref()
-                    .and_then(CloudRankProfileSchema::from_user);
-            }
             out.push(info);
             continue;
         }
@@ -321,8 +314,21 @@ fn cloud_infos_from_snapshots(
     Ok(out)
 }
 
-fn cloud_info_from_item(item: &WebRankingItemSchema) -> Option<CloudRankInfoSchema> {
-    cloud_info_from_item_with_metrics(item, None)
+/// A row of a query or check-room answer, with its `profile` block when the
+/// request asked for one; requested and adjacent rows are treated alike.
+fn cloud_info_for_row(
+    item: &WebRankingItemSchema,
+    metrics: Option<&RankingScoreGrowthSchema>,
+    include_profile: bool,
+) -> Option<CloudRankInfoSchema> {
+    let mut info = cloud_info_from_item_with_metrics(item, metrics)?;
+    if include_profile {
+        info.profile = item
+            .user_data
+            .as_ref()
+            .and_then(CloudRankProfileSchema::from_user);
+    }
+    Some(info)
 }
 
 fn cloud_info_from_item_with_metrics(
@@ -549,6 +555,14 @@ mod tests {
         );
         assert_eq!(
             rich.ranks[1].profile.as_ref().and_then(|p| p.card_id),
+            Some(1300)
+        );
+        // An adjacent row is a player too and carries the same block.
+        assert_eq!(
+            rich.next
+                .as_ref()
+                .and_then(|next| next.profile.as_ref())
+                .and_then(|p| p.card_id),
             Some(1300)
         );
         // The word and the honour missions stay web-only.

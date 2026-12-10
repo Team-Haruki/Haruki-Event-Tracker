@@ -86,7 +86,7 @@ pub(super) async fn build_rank_snapshots_response(
         None => "total".to_owned(),
     };
     // Cloud consumers read only the name off a snapshot row
-    // (`cloud::cloud_info_from_item`) unless they asked for the profile; the
+    // (`cloud::cloud_info_for_row`) unless they asked for the profile; the
     // web keeps the profile.
     let projection = match audience {
         ApiAudience::Cloud if !include_profile => UserProjection::NameOnly,
