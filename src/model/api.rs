@@ -516,6 +516,51 @@ pub struct CloudRankInfoSchema {
     pub speed_window: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub character_id: Option<i64>,
+    /// What the player shows on a ranking row; present only when the request
+    /// asked for it (`includeProfile=true`) and the users table has any of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<CloudRankProfileSchema>,
+}
+
+/// The display half of a users-table row for cloud consumers that draw a
+/// ranking row: leader card, profile honours, player frames and the Cheerful
+/// Carnival team. The profile word and honour missions stay web-only.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRankProfileSchema {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cheerful_team_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_master_rank: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_special_training_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub card_default_image: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub profile_honors: Vec<UserProfileHonor>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub user_player_frames: Vec<UserPlayerFrame>,
+}
+
+impl CloudRankProfileSchema {
+    /// `None` for a row that carries nothing to draw.
+    pub fn from_user(user: &RecordedUserNameSchema) -> Option<Self> {
+        let profile = Self {
+            cheerful_team_id: user.cheerful_team_id,
+            card_id: user.card_id,
+            card_level: user.card_level,
+            card_master_rank: user.card_master_rank,
+            card_special_training_status: user.card_special_training_status.clone(),
+            card_default_image: user.card_default_image.clone(),
+            profile_honors: user.profile_honors.clone(),
+            user_player_frames: user.user_player_frames.clone(),
+        };
+        (profile != Self::default()).then_some(profile)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
