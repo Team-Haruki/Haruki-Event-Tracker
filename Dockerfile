@@ -1,5 +1,5 @@
 # ── Build stages (cargo-chef: dependencies are cooked in their own cached layer) ──
-FROM lukemathwalker/cargo-chef:0.1.78-rust-1.99-alpine AS chef
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100.0-alpine AS chef
 
 RUN apk add --no-cache \
     musl-dev gcc g++ cmake make perl pkgconfig linux-headers
@@ -20,7 +20,7 @@ COPY src ./src
 RUN cargo build --release --locked --bin haruki-event-tracker && \
     strip target/release/haruki-event-tracker
 
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 COPY --from=builder /app/target/release/haruki-event-tracker ./haruki-event-tracker
