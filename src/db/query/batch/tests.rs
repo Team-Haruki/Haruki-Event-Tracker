@@ -583,6 +583,114 @@ async fn sqlite_wal_rolls_back_partial_insert_before_retry() {
 }
 
 #[tokio::test]
+async fn sqlite_wal_checkpoints_once_the_file_outgrows_its_limit_not_in_the_commit() {
+    use crate::db::engine::EngineRole;
+    use crate::model::db_config::DbConfig;
+
+    // 256 frames instead of the production 4,096 keeps the test short.
+    const LIMIT: u64 = 32 + 256 * (4096 + 24);
+    const ROWS: usize = 512;
+    let event = 6171;
+    let region = SekaiServerRegion::Jp;
+    let info = UserDimRow::from_record(
+        region,
+        event,
+        &UidAnonymizer::disabled(),
+        &record(1, "101", 1, 10),
+    );
+    let profiles = HashMap::from([(101, info)]);
+    let rows = |tick: i64| {
+        (0..ROWS as i64)
+            .map(|i| SampleRow {
+                timestamp: 1_700_000_000 + tick * ROWS as i64 + i,
+                uid: 101,
+                score: i,
+                rank: 1,
+            })
+            .collect::<Vec<_>>()
+    };
+    for wal in [true, false] {
+        let path = std::env::temp_dir().join(format!("het-ckpt-{}.sqlite", rand::random::<u64>()));
+        std::fs::File::create_new(&path).unwrap();
+        let wal_len = || {
+            let mut file = path.clone().into_os_string();
+            file.push("-wal");
+            std::fs::metadata(file).map_or(0, |file| file.len())
+        };
+        let engine = DatabaseEngine::connect(
+            &DbConfig {
+                dialect: "sqlite".into(),
+                dsn: format!("sqlite://{}", path.display()),
+                sqlite_wal: wal,
+                max_open_conns: 1,
+                ..Default::default()
+            },
+            EngineRole::Writer,
+        )
+        .await
+        .unwrap()
+        .with_wal_limit(LIMIT);
+        engine
+            .conn()
+            .execute_unprepared(&format!("PRAGMA journal_size_limit={LIMIT}"))
+            .await
+            .unwrap();
+        create_event_tables(&engine, region, event, false)
+            .await
+            .unwrap();
+        let mut state = EventWriteState::new(event);
+        let mut tick = 0;
+        let mut flush = async |state: &mut EventWriteState| {
+            let main = rows(tick);
+            tick += 1;
+            let batch = FlushBatch {
+                main: &main,
+                world_bloom: &[],
+                profiles: &profiles,
+            };
+            state.flush(&engine, batch).await.unwrap();
+        };
+        if wal {
+            // Two cycles: the second starts from a WAL that was cut back.
+            for cycle in 0..2 {
+                let mut flushes = 0;
+                let checkpoint = loop {
+                    flush(&mut state).await;
+                    flushes += 1;
+                    let over = wal_len() > LIMIT;
+                    let checkpoint = engine.checkpoint_wal_if_due().await.unwrap();
+                    assert_eq!(checkpoint.is_some(), over, "cycle {cycle}");
+                    if let Some(checkpoint) = checkpoint {
+                        break checkpoint;
+                    }
+                    assert!(flushes < 64, "the WAL never reached its limit");
+                };
+                assert!(flushes > 1 && checkpoint.complete(), "{checkpoint:?}");
+                assert!(checkpoint.frames > 256, "{checkpoint:?}");
+                // Complete, yet due until a writer restarts the WAL.
+                let again = engine.checkpoint_wal_if_due().await.unwrap();
+                assert_eq!(again, Some(checkpoint));
+                flush(&mut state).await;
+                assert_eq!(wal_len(), LIMIT);
+                assert_eq!(engine.checkpoint_wal_if_due().await.unwrap(), None);
+            }
+        } else {
+            for _ in 0..4 {
+                flush(&mut state).await;
+                assert_eq!(engine.checkpoint_wal_if_due().await.unwrap(), None);
+            }
+        }
+        // One user, then a time row and a ranking row per sample.
+        assert_eq!(
+            dump_tables(&engine, event, false).await.len(),
+            1 + 2 * tick as usize * ROWS
+        );
+        engine.close().await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn sqlite_large_flush_rolls_back_every_table_on_last_chapter_chunk() {
     let conn = Database::connect("sqlite::memory:").await.unwrap();
     let engine = DatabaseEngine::from_connection(conn, DatabaseBackend::Sqlite);

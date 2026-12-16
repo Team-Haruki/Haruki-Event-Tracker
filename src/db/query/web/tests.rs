@@ -79,6 +79,20 @@ async fn web_ranking_search_paginates_and_projects_public_ids() {
     assert_eq!(user.card_level, Some(60));
     assert_eq!(user.profile_honors[0].honor_id, Some(95));
     assert_eq!(user.user_player_frames[0].player_frame_id, Some(10050));
+
+    // The next page starts right after the last row returned.
+    let filter = WebRankingFilter { cursor, ..filter };
+    let (items, cursor) = search_rankings(&engine, event_id, &filter, PublicUserIdMode::Unique)
+        .await
+        .unwrap();
+    let [item] = &items[..] else {
+        panic!("expected one ranking on the second page");
+    };
+    let RecordedRankData::Normal(row) = &item.rank_data else {
+        panic!("expected normal ranking");
+    };
+    assert_eq!(row.rank, 2);
+    assert_eq!(cursor, None);
 }
 
 #[tokio::test]

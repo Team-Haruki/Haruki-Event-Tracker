@@ -593,9 +593,12 @@ async fn insert_rankings<C: ConnectionTrait>(
     // SeaQuery has no SQLite OR FAIL option. Avoid a per-statement rollback
     // journal, retaining the builder's identifiers, binds and conflict target.
     let mut stmt = DatabaseBackend::Sqlite.build(insert);
-    if stmt.sql.starts_with("INSERT INTO ") {
-        stmt.sql.insert_str("INSERT".len(), " OR FAIL");
+    if !stmt.sql.starts_with("INSERT INTO ") {
+        return Err(DbErr::Custom(
+            "ranking insert no longer starts with INSERT INTO".into(),
+        ));
     }
+    stmt.sql.insert_str("INSERT".len(), " OR FAIL");
     conn.execute_raw(stmt).await?;
     Ok(())
 }

@@ -94,6 +94,7 @@ async fn partial_flush_notifies_only_committed_rows_and_retries_the_rest() {
         f.tick(1000).await,
         [Prepare(1), Fetch(1), Begin(1), Abort(1)]
     );
+    assert_eq!(f.io.state().upkeep_after_notify, [false]);
     {
         let mut s = f.io.state();
         s.score = 101;
@@ -111,6 +112,8 @@ async fn partial_flush_notifies_only_committed_rows_and_retries_the_rest() {
             Notify(1, Some(1)),
         ]
     );
+    // Storage upkeep waits for the push, once per operation.
+    assert_eq!(f.io.state().upkeep_after_notify, [false, true]);
     assert!(f.io.state().ranks.is_empty());
     assert!(f.io.state().hashes.is_empty());
     assert_eq!(
@@ -209,12 +212,30 @@ async fn event_end_waits_for_commit_and_profile_failure_keeps_ranking_notificati
         ..Default::default()
     });
     assert_eq!(f.tick(1000).await, [Prepare(1), Fetch(1)]);
-    assert!(f.tick(1600).await.is_empty());
+    // Aggregating: the buffered sample lands without waiting for the final record.
     f.io.state().fail_flush = Some(1);
+    assert_eq!(f.tick(1600).await, [Begin(1), Abort(1)]);
+    assert_eq!(
+        f.tick(1601).await,
+        [
+            Begin(1),
+            Commit(1, vec![(1000, 100)]),
+            Finish(1, Some("0/2".into())),
+            Ranks(1),
+            Border("jp-event-1-main-border".into()),
+            Notify(1, Some(1)),
+        ]
+    );
+    assert!(f.tick(1602).await.is_empty());
+    {
+        let mut s = f.io.state();
+        s.score = 110;
+        s.fail_flush = Some(3);
+    }
     assert_eq!(f.tick(2200).await, [Fetch(1), Begin(1), Abort(1)]);
     assert!(f.io.state().ended.is_empty());
     let log = f.tick(2201).await;
-    assert!(log.ends_with(&[Notify(1, Some(1)), End(1)]), "{log:?}");
+    assert!(log.ends_with(&[Notify(1, Some(2)), End(1)]), "{log:?}");
     {
         let mut s = f.io.state();
         s.score = 120;
@@ -226,17 +247,24 @@ async fn event_end_waits_for_commit_and_profile_failure_keeps_ranking_notificati
             Fetch(1),
             Begin(1),
             Commit(1, vec![(2202, 120)]),
-            Finish(1, Some("0/3".into())),
+            Finish(1, Some("0/5".into())),
             Ranks(1),
             Begin(1),
             Abort(1),
-            Notify(1, Some(2)),
+            Notify(1, Some(3)),
         ]
     );
     f.io.state().fail_profiles = false;
+    // A profile-only refresh moves the epoch too, so it is pushed.
     assert_eq!(
         f.tick(2203).await,
-        [Fetch(1), Begin(1), Profiles(1), Finish(1, None)]
+        [
+            Fetch(1),
+            Begin(1),
+            Profiles(1),
+            Finish(1, None),
+            Notify(1, Some(4)),
+        ]
     );
     assert!(f.tick(2204).await.is_empty());
 }

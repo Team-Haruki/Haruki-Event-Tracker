@@ -371,7 +371,10 @@ async fn configure_server(
             border_fetch_interval_secs: server_cfg.tracker.border_fetch_interval_secs,
             flush_interval_secs: server_cfg.tracker.flush_interval_secs,
             flush_max_rows: server_cfg.tracker.flush_max_rows.max(1),
-            pending_max_bytes: server_cfg.tracker.pending_max_bytes.max(1),
+            pending_max_bytes: match server_cfg.tracker.pending_max_bytes {
+                0 => usize::MAX,
+                bytes => bytes,
+            },
             flush_hot_ranks: server_cfg.tracker.flush_hot_ranks,
         },
         &server_cfg.master_data_dir,

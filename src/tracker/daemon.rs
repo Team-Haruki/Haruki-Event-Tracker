@@ -174,6 +174,14 @@ impl HarukiEventTracker {
         }
         if event.event_status == SekaiEventStatus::Aggregating {
             tracing::debug!(event_id = event.event_id, "event aggregating, skipping");
+            // Samples buffered before the cutoff must not wait for the final record.
+            if let Err(err) = base.flush_buffered_samples().await {
+                tracing::error!(
+                    %err,
+                    event_id = event.event_id,
+                    "failed to flush buffered samples while aggregating"
+                );
+            }
             return true;
         }
         if Self::handle_event_ended(base, event).await {

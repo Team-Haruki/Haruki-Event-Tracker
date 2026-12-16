@@ -186,6 +186,11 @@ impl RankingWriter for DatabaseEngine {
             .refresh_profiles(self, server, anonymizer, records)
             .await
     }
+    async fn upkeep(&self) {
+        if let Err(err) = self.checkpoint_wal_if_due().await {
+            tracing::warn!(%err, "deferred SQLite WAL checkpoint failed");
+        }
+    }
 }
 
 struct LiveUpdates {

@@ -54,6 +54,8 @@ struct State {
     ended: HashSet<i64>,
     hashes: HashMap<String, [u8; 32]>,
     log: Vec<Action>,
+    /// Per upkeep call: whether a push was the last thing before it.
+    upkeep_after_notify: Vec<bool>,
 }
 
 #[derive(Default)]
@@ -221,6 +223,11 @@ impl RankingWriter for Memory {
         }
         s.log.push(Profiles(state.event_id()));
         Ok(())
+    }
+    async fn upkeep(&self) {
+        let mut s = self.state();
+        let notified = matches!(s.log.last(), Some(Notify(..)));
+        s.upkeep_after_notify.push(notified);
     }
 }
 

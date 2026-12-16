@@ -171,7 +171,7 @@ pub async fn world_bloom_rank_snapshot_rows(
 /// The rank of `user_id`'s newest row within `cut` (World Bloom: in the
 /// chapter), resolved on the `(…, user_id_key, time_id)` index — the lookup
 /// that pairs with [`rank_snapshot_rows`] at the same cut.
-#[tracing::instrument(skip(engine), fields(event_id, character_id))]
+#[tracing::instrument(skip(engine, user_id), fields(event_id, character_id))]
 pub async fn user_rank_as_of(
     engine: &DatabaseEngine,
     event_id: i64,

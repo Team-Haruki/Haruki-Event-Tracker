@@ -90,8 +90,8 @@ pub async fn web_cache_headers(req: Request, next: Next) -> Response {
     } else {
         LIVE_CACHE_CONTROL
     };
-    // Axum has already stripped the HEAD body. Never hash the empty body
-    // as the ETag of the corresponding GET.
+    // The HEAD body is dropped after this layer; skip buffering and
+    // hashing it for an ETag.
     if head {
         let mut response = with_cache_control(response, cache_control);
         ensure_vary_accept_encoding(response.headers_mut());

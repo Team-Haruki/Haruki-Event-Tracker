@@ -208,7 +208,7 @@ servers:
       border_fetch_interval_secs: 0 # 榜线（border）接口的最小抓取间隔（秒）；间隔内仅追踪 Top100，可在秒级采集时把上游请求量减半。0 表示每 tick 都抓（旧行为）
       flush_interval_secs: 0 # 采样-落库解耦窗口（秒）：增量行先攒在内存（保留各自的秒级时间戳，trace 精度不损失），按窗口整批落库；latest 类接口最多滞后一个窗口。0 表示每 tick 直写（旧行为）
       flush_max_rows: 2000   # 达到即提前落库的行数阈值
-      pending_max_bytes: 67108864 # 待写队列达到此估算字节数后，先重试写入再接收新采样
+      pending_max_bytes: 67108864 # 待写队列达到此估算字节数后，先重试写入再接收新采样；0 表示不限制（数据库长时间不可用时内存会持续增长）
       flush_hot_ranks: 0     # 变更触及 rank <= 该值时立即落库（冲刺期头部名次保持秒级新鲜）；0 表示禁用
       second_level_track_type: "range" # 秒级追踪类型：range（范围排名），specific（指定排名）
       # =========== 当 second_level_track_type 为 range 时生效 ============
@@ -231,7 +231,8 @@ servers:
       dsn: "postgres://haruki_user:YOUR_PASSWORD_HERE@localhost:5432/haruki_tracker_jp?sslmode=disable"
 
       # 仅限本地 SQLite 文件。开启后使用 WAL 和 FULL 同步，目录须允许创建 -wal 和 -shm 文件。
-      # 每个连接在 4096 页时尝试自动检查点。4 KiB 页约 16 MiB，长读事务可能让 WAL 继续增长。
+      # WAL 文件超过约 16 MiB 后，采集器在推送之后执行检查点，连接上的自动检查点为 16384 页，只作后备。
+      # WAL 通常略高于 16 MiB，4 KiB 页时最坏约 64 MiB，长读事务可能让它继续增长。
       # 开启后每条 SQLite 连接的页缓存目标为 4 MiB，按需分配，连接池较大时注意总内存。
       # WAL 会保存在数据库中，改回 false 只停止设置日志模式，已有文件仍保留 WAL。
       sqlite_wal: false
@@ -417,7 +418,7 @@ servers:
 #    MySQL:
 #      "mysql://myuser:mypass@localhost:3306/mydb?charset=utf8mb4"
 #    SQLite:
-#      "file:./tracker.db?cache=shared&mode=rwc"
+#      "sqlite://./tracker.db?mode=rwc"
 #
 # 3. Master data 读取：
 #    - 本地目录：data/haruki-sekai-master/master

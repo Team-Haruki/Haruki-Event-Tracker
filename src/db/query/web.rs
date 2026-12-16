@@ -544,8 +544,10 @@ pub async fn search_ranking_rows(
     let mut rows = RankingPageRow::find_by_statement(backend.build(&stmt))
         .all(engine.conn())
         .await?;
+    // The cursor predicates are strict, so it names the last row returned.
     let next_cursor = if rows.len() > filter.limit as usize {
-        rows.pop().map(|row| row.cursor())
+        rows.truncate(filter.limit as usize);
+        rows.last().map(|row| row.cursor())
     } else {
         None
     };
@@ -620,8 +622,10 @@ pub async fn search_world_bloom_ranking_rows(
     let mut rows = WorldBloomRankingPageRow::find_by_statement(backend.build(&stmt))
         .all(engine.conn())
         .await?;
+    // The cursor predicates are strict, so it names the last row returned.
     let next_cursor = if rows.len() > filter.limit as usize {
-        rows.pop().map(|row| row.cursor())
+        rows.truncate(filter.limit as usize);
+        rows.last().map(|row| row.cursor())
     } else {
         None
     };

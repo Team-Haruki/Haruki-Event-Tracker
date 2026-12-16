@@ -68,6 +68,7 @@ pub struct TrackerTuning {
     /// Flush early once this many rows are pending.
     pub flush_max_rows: usize,
     /// Backpressure threshold for pending samples during a write outage.
+    /// `usize::MAX` (a configured `0`) never applies it.
     pub pending_max_bytes: usize,
     /// Flush immediately when a change touches rank <= this value, keeping
     /// the top of the leaderboard second-fresh during sprints. `0` disables.
@@ -304,7 +305,7 @@ impl EventTrackerBase {
         }
 
         let result = self.refresh_profiles_and_rankings(now).await;
-        self.notify_if_committed();
+        self.notify_then_upkeep().await;
         result
     }
 
@@ -342,6 +343,8 @@ impl EventTrackerBase {
 
         self.finish_cache_update(None, "failed to bump API cache epoch after user refresh")
             .await;
+        // The epoch moved, so clients must hear of it as cluster readers do.
+        self.notify_pending = true;
         self.last_post_end_user_refresh_at = Some(now);
         Ok(changed)
     }
@@ -412,7 +415,7 @@ impl EventTrackerBase {
         let result = self
             .persist_ranking_data(&data, only_world_bloom, force_flush, true, now)
             .await;
-        self.notify_if_committed();
+        self.notify_then_upkeep().await;
         result
     }
 
@@ -666,7 +669,7 @@ impl EventTrackerBase {
             return Ok(false);
         }
         let result = self.flush_pending(false, self.deps.now()).await;
-        self.notify_if_committed();
+        self.notify_then_upkeep().await;
         result
     }
 
@@ -749,6 +752,12 @@ impl EventTrackerBase {
             .updates
             .finish(self.server, self.event_id, lsn, self.deps.now(), message)
             .await;
+    }
+
+    /// Ends a ranking operation: the push goes out before any upkeep.
+    async fn notify_then_upkeep(&mut self) {
+        self.notify_if_committed();
+        self.deps.writer.upkeep().await;
     }
 
     fn notify_if_committed(&mut self) {

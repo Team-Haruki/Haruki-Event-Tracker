@@ -89,6 +89,9 @@ pub(crate) trait RankingWriter: Send + Sync {
         records: &[PlayerEventRankingRecordSchema],
         state: &mut EventWriteState,
     ) -> Result<(), DbErr>;
+    /// Deferred storage upkeep. Runs after an operation's updates were
+    /// published, so it never delays what clients see.
+    async fn upkeep(&self) {}
 }
 
 #[async_trait]

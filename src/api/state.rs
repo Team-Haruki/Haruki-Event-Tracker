@@ -83,7 +83,7 @@ struct QueryServices {
     query_limiter: ApiQueryLimiter,
     anonymizer: UidAnonymizer,
     user_table_extensions: Mutex<HashMap<EventKey, Arc<OnceCell<()>>>>,
-    known_events: quick_cache::sync::Cache<EventKey, (bool, Instant)>,
+    known_events: quick_cache::sync::Cache<EventKey, EventVerdict>,
     event_probes: Semaphore,
 }
 
@@ -107,6 +107,18 @@ struct EventKey {
     server: SekaiServerRegion,
     event_id: i64,
 }
+
+/// Event tables are never dropped while serving, so only a miss expires.
+#[derive(Clone, Copy)]
+enum EventVerdict {
+    Known,
+    MissingUntil(Instant),
+}
+
+/// A reader can be ahead of the writer that creates the tables.
+const MISSING_EVENT_TTL: Duration = Duration::from_secs(2);
+/// Longest a request waits for a verdict, its own probe or another's.
+const EVENT_PROBE_WAIT: Duration = Duration::from_secs(5);
 
 impl AppState {
     pub fn new(
@@ -327,24 +339,39 @@ impl QueryState {
             return Err(ApiError::BadRequest("event ID must be positive".into()));
         }
         let key = EventKey { server, event_id };
-        let exists = match self.inner.known_events.get(&key) {
-            Some((exists, expires_at)) if Instant::now() < expires_at => exists,
-            _ => {
-                let _permit = self.inner.event_probes.try_acquire().map_err(|_| {
-                    ApiError::ServiceUnavailable("event lookup concurrency limit reached".into())
-                })?;
-                let exists = table_exists(engine, &TableKind::TimeId.format(event_id)).await?;
-                let ttl = Duration::from_secs(if exists { 300 } else { 2 });
-                self.inner
-                    .known_events
-                    .insert(key, (exists, Instant::now() + ttl));
-                exists
+        let events = &self.inner.known_events;
+        match events.get(&key) {
+            Some(EventVerdict::Known) => return Ok(()),
+            Some(EventVerdict::MissingUntil(until)) if Instant::now() < until => {
+                return Err(ApiError::NotFound);
             }
-        };
-        if exists {
-            Ok(())
-        } else {
-            Err(ApiError::NotFound)
+            Some(EventVerdict::MissingUntil(_)) => {
+                // Never a probe in flight or a verdict that replaced this one.
+                events.remove_if(&key, |verdict| {
+                    matches!(verdict, EventVerdict::MissingUntil(until) if Instant::now() >= *until)
+                });
+            }
+            None => {}
+        }
+        // A burst waits for one probe's verdict; a failed probe hands over
+        // to one waiter at a time, so the wait is bounded.
+        let probe = events.get_or_insert_async(&key, async {
+            let _permit = self.inner.event_probes.acquire().await.map_err(|_| {
+                ApiError::ServiceUnavailable("event lookup is shutting down".into())
+            })?;
+            let exists = table_exists(engine, &TableKind::TimeId.format(event_id)).await?;
+            Ok::<_, ApiError>(if exists {
+                EventVerdict::Known
+            } else {
+                EventVerdict::MissingUntil(Instant::now() + MISSING_EVENT_TTL)
+            })
+        });
+        let verdict = tokio::time::timeout(EVENT_PROBE_WAIT, probe)
+            .await
+            .map_err(|_| ApiError::ServiceUnavailable("event lookup timed out".into()))??;
+        match verdict {
+            EventVerdict::Known => Ok(()),
+            EventVerdict::MissingUntil(_) => Err(ApiError::NotFound),
         }
     }
 
@@ -383,7 +410,7 @@ mod tests {
     use crate::api::limiter::ApiQueryLimiter;
     use crate::config::ApiQueryConfig;
     use crate::db::schema::create_event_tables;
-    use sea_orm::{Database, DatabaseBackend};
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend};
 
     #[tokio::test]
     async fn extracted_states_share_limits_and_engines_across_role_wiring() {
@@ -477,6 +504,41 @@ mod tests {
             .ensure_user_table_extensions(&engine, SekaiServerRegion::Jp, 123)
             .await
             .unwrap();
+
+        // A burst wider than the probe limit waits instead of being refused.
+        let query = state.query();
+        let burst = (0..64).map(|_| query.require_known_event(&engine, SekaiServerRegion::Jp, 123));
+        for result in futures::future::join_all(burst).await {
+            result.unwrap();
+        }
+        let missing = || query.require_known_event(&engine, SekaiServerRegion::Jp, 124);
+        assert!(matches!(missing().await, Err(ApiError::NotFound)));
+        // The miss is remembered: the tables appear, the verdict stays.
+        create_event_tables(&engine, SekaiServerRegion::Jp, 124, false)
+            .await
+            .unwrap();
+        assert!(matches!(missing().await, Err(ApiError::NotFound)));
+        // Once it expires the event is probed again and then known for good.
+        query.inner.known_events.insert(
+            EventKey {
+                server: SekaiServerRegion::Jp,
+                event_id: 124,
+            },
+            EventVerdict::MissingUntil(Instant::now()),
+        );
+        missing().await.unwrap();
+        engine
+            .conn()
+            .execute_unprepared(&format!("DROP TABLE {}", TableKind::TimeId.format(124)))
+            .await
+            .unwrap();
+        missing().await.unwrap();
+        assert!(matches!(
+            query
+                .require_known_event(&engine, SekaiServerRegion::Jp, 0)
+                .await,
+            Err(ApiError::BadRequest(_))
+        ));
 
         // Event not created yet (reader ahead of the writer): 404, not 500.
         let reader = DatabaseEngine::from_connection(

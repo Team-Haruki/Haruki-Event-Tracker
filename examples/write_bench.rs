@@ -6,6 +6,9 @@
 //!
 //! Append `bulk 300` for three batch sizes or `indexes 48` for WAL per row
 //! (sqlite-wal or a dedicated PostgreSQL instance with no concurrent writes).
+//! sqlite-wal checkpoints between flushes, outside the timed commit, as the
+//! tracker does. Set HET_BENCH_WAL_PAGES to time commit-time checkpoints at
+//! that threshold instead.
 //! With --features write-timing, use `profile 300` for per-stage timings.
 //! Use `profile-small 1200` to isolate 112-row writes from larger batches.
 
@@ -87,6 +90,7 @@ async fn run(
     runs: usize,
     layout: Option<Layout>,
     profiling: bool,
+    deferred: bool,
 ) -> Result<()> {
     #[cfg(feature = "write-timing")]
     let mut timings = Vec::with_capacity(if profiling { runs } else { 0 });
@@ -105,6 +109,7 @@ async fn run(
     let anon = UidAnonymizer::enabled("synthetic-benchmark");
     let mut state = EventWriteState::new(event);
     let mut elapsed = Vec::with_capacity(runs);
+    let mut checkpoints = Vec::new();
     let mut total_rows = 0;
     for tick in 0..WARMUP + runs {
         let mut main = Vec::new();
@@ -167,6 +172,29 @@ async fn run(
             elapsed.push(duration);
             total_rows += main.len() + world_bloom.len();
         }
+        if deferred && std::env::var_os("HET_BENCH_SAMPLES").is_some() {
+            println!("flush {workload:?} {tick} {}", duration.as_nanos());
+        }
+        if deferred {
+            let start = Instant::now();
+            let done = engine.checkpoint_wal_if_due().await?;
+            if let Some(checkpoint) = done {
+                ensure!(
+                    checkpoint.complete(),
+                    "checkpoint left frames: {checkpoint:?}"
+                );
+                if std::env::var_os("HET_BENCH_SAMPLES").is_some() {
+                    println!(
+                        "checkpoint {workload:?} {tick} {} {}",
+                        checkpoint.frames,
+                        start.elapsed().as_nanos()
+                    );
+                }
+                if tick >= WARMUP {
+                    checkpoints.push(start.elapsed());
+                }
+            }
+        }
     }
     #[cfg(feature = "write-timing")]
     if profiling {
@@ -199,14 +227,28 @@ async fn run(
     elapsed.sort_unstable();
     let seconds = elapsed.iter().sum::<Duration>().as_secs_f64();
     let ms = |percent: usize| elapsed[(runs * percent).div_ceil(100) - 1].as_secs_f64() * 1000.0;
-    println!(
-        "{label} rows/flush={} runs={runs} p50_ms={:.4} p95_ms={:.4} p99_ms={:.4} rows/s={:.0}",
+    print!(
+        "{label} rows/flush={} runs={runs} p50_ms={:.4} p95_ms={:.4} p99_ms={:.4} max_ms={:.4} rows/s={:.0}",
         total_rows / runs,
         ms(50),
         ms(95),
         ms(99),
+        ms(100),
         total_rows as f64 / seconds
     );
+    if deferred {
+        // Untimed above: the tracker runs these after publishing the flush.
+        let upkeep = checkpoints.iter().sum::<Duration>().as_secs_f64();
+        let max = checkpoints.iter().max().copied().unwrap_or_default();
+        print!(
+            " checkpoints={} checkpoint_mean_ms={:.4} checkpoint_max_ms={:.4} rows/s_with_checkpoints={:.0}",
+            checkpoints.len(),
+            upkeep * 1000.0 / checkpoints.len().max(1) as f64,
+            max.as_secs_f64() * 1000.0,
+            total_rows as f64 / (seconds + upkeep)
+        );
+    }
+    println!();
     Ok(())
 }
 
@@ -273,6 +315,8 @@ async fn main() -> Result<()> {
     )
     .await?;
     let profiling = matches!(suite.as_str(), "profile" | "profile-small");
+    let inline_checkpoints = std::env::var_os("HET_BENCH_WAL_PAGES").is_some();
+    let deferred = sqlite_wal && suite != "indexes" && !inline_checkpoints;
     if engine.backend() == DatabaseBackend::Sqlite {
         let settings = engine
             .conn()
@@ -288,6 +332,8 @@ async fn main() -> Result<()> {
             let pages = value.parse::<u32>()?;
             ensure!(sqlite_wal && suite != "indexes" && (1..=65536).contains(&pages));
             indexes::scalar(&engine, &format!("PRAGMA wal_autocheckpoint={pages}")).await?;
+            // The engine's WAL size cap belongs to the deferred checkpoints.
+            indexes::scalar(&engine, "PRAGMA journal_size_limit=-1").await?;
         }
         let pages = indexes::scalar(&engine, "PRAGMA wal_autocheckpoint").await?;
         if let Ok(value) = std::env::var("HET_BENCH_CACHE_KIB") {
@@ -300,7 +346,12 @@ async fn main() -> Result<()> {
         }
         let cache = indexes::scalar(&engine, "PRAGMA cache_size").await?;
         println!(
-            "SQLite journal_mode={journal} synchronous={sync} wal_autocheckpoint={pages} cache_size={cache}"
+            "SQLite journal_mode={journal} synchronous={sync} wal_autocheckpoint={pages} cache_size={cache} checkpoints={}",
+            if deferred {
+                "between-flushes"
+            } else {
+                "at-commit"
+            }
         );
         ensure!(!sqlite_wal || journal == "wal");
         ensure!(sync >= 2, "expected at least FULL synchronization");
@@ -328,6 +379,7 @@ async fn main() -> Result<()> {
                 runs,
                 Some(layout),
                 false,
+                false,
             )
             .await?;
         }
@@ -348,6 +400,7 @@ async fn main() -> Result<()> {
                 runs,
                 None,
                 profiling,
+                deferred,
             )
             .await?;
         }

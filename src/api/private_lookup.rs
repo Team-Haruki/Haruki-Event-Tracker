@@ -113,15 +113,26 @@ impl PrivateLookupVerifier {
     pub fn from_config(config: &ToolboxConfig) -> Option<Self> {
         let base_url = normalize_base_url(&config.base_url)?;
         let secret = config.auth_proxy_secret.trim();
+        // Told apart from "not configured" in the log, never by the value.
+        let rejected = |setting: &str| {
+            tracing::warn!(
+                setting,
+                "toolbox credential is not a valid header value; private lookups are disabled"
+            );
+        };
         let auth_proxy_secret = (!secret.is_empty())
             .then(|| sensitive_header(secret))
             .transpose()
+            .inspect_err(|_| rejected("auth_proxy_secret"))
             .ok()?;
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let authorization = config.authorization.trim();
         if !authorization.is_empty() {
-            headers.insert(AUTHORIZATION, sensitive_header(authorization).ok()?);
+            let value = sensitive_header(authorization)
+                .inspect_err(|_| rejected("authorization"))
+                .ok()?;
+            headers.insert(AUTHORIZATION, value);
         }
         if let Ok(value) = HeaderValue::from_str(config.user_agent.trim())
             && !value.as_bytes().is_empty()
