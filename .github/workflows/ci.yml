@@ -20,7 +20,7 @@ concurrency:
 jobs:
   rust:
     name: Rust
-    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@6c3ac56187866304ae7b17d388b33ef4e7284647
+    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
     with:
       coverage: true # tests run once, with Redis, and feed Sonar
       redis-image: docker.io/library/redis:7-alpine
@@ -40,7 +40,7 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d388b33ef4e7284647
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
     with:
       defer-moving-tags: true # push :sha-* right away; :main moves after CI OK (docker-tags)
       cache-backend: registry
