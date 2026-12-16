@@ -15,6 +15,10 @@ path = "src/lib.rs"
 name = "haruki-event-tracker"
 path = "src/main.rs"
 
+[features]
+# Optional probes for the write_bench example. Disabled in server builds.
+write-timing = []
+
 [dependencies]
 # Async runtime
 tokio = { version = "1.52", features = ["full"] }
@@ -116,6 +120,8 @@ rand = "0.10"
 opendal = { version = "0.57", default-features = false, features = ["services-fs", "services-s3", "services-http", "reqwest-rustls-tls", "executors-tokio", "auto-register-services", "layers-retry", "layers-timeout"] }
 
 [dev-dependencies]
+# Parse production module references in the architecture tests.
+syn = { version = "2", features = ["full", "visit"] }
 tokio = { version = "1.52", features = ["full", "test-util", "macros"] }
 # Decoders for the compression tests; the same features tower-http enables.
 async-compression = { version = "0.4", features = ["tokio", "gzip", "brotli", "zstd"] }

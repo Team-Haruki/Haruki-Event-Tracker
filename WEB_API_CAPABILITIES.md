@@ -257,7 +257,8 @@ Existing historical tables receive user/profile column lazy migration through th
   - reduce online query load for website dashboards.
 - Cache and rate-limit policy:
   - query-hash cache shipped (`api/cache.rs`, epoch-versioned L1 + Redis L2); trace-query concurrency limiting shipped (`api/limiter.rs`).
-  - still open: per-IP rate limiting and stricter limits for fuzzy profile search.
+  - user search bounds query text and has a separate database concurrency limit.
+  - still open: per-IP rate limiting.
 - Public API v2 documentation:
   - document Bot-compatible legacy endpoints separately from web endpoints.
   - make privacy behavior explicit.
@@ -265,7 +266,8 @@ Existing historical tables receive user/profile column lazy migration through th
 ## Privacy Defaults
 
 - Public website APIs should only accept and return `unique_id`; the exact-UID check-room above is the sole opt-in exception and reveals only the queried player.
-- `privacy.uid_anonymization.enabled` is mandatory on cluster writers so every user gets a `unique_id` at write time; the cloud group (`/api/v2/cloud/*`, bearer-token gated via `cloud_api.tokens`) keeps speaking raw UIDs regardless of that switch.
+- `privacy.uid_anonymization.enabled` is mandatory on cluster writers so every user gets a `unique_id` at write time. The cloud group (`/api/v2/cloud/*`) uses raw UIDs and requires a bearer token from `cloud_api.tokens` by default. An empty token list allows access only when `cloud_api.allow_unauthenticated` is explicitly enabled.
+- Configure `backend.trusted_proxies` with the authentication proxy addresses. The proxy must strip client-supplied identity headers before injecting the authenticated subject. Keep the `/ws` query string out of gateway logs.
 - Raw UID remains internal database data for deduplication and maintenance.
 - `twitterId` should stay out of persistence and API responses unless a separate privacy review approves it.
 - Logs and cache keys for web endpoints should use public IDs and query filters only.

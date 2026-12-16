@@ -11,12 +11,11 @@ use sea_orm::sea_query::{Alias, Query};
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, FromQueryResult};
 
 use crate::db::engine::DatabaseEngine;
+use crate::db::query::alignment::time_ids_are_timestamps;
 use crate::db::query::lines::{RankEdge, RankEdgeSpec, grouped_rank_edge_select, rank_edge_select};
 use crate::db::query::ranking::{fetch_all_rankings, fetch_latest_ranking};
 use crate::db::query::score_samples::{ScoreSample, fetch_user_score_samples};
-use crate::db::query::trace::{
-    TraceSubject, forget_time_id_shape, legacy, time_ids_are_timestamps,
-};
+use crate::db::query::trace::{TraceSubject, legacy};
 use crate::db::query::user::PublicUserIdMode;
 use crate::db::query::web::{
     PlayerGrowthRow, RankSnapshotCut, RankingPageRow, UserProjection, WebRankingCursor,
@@ -946,9 +945,8 @@ async fn run_equivalence(engine: &DatabaseEngine, first_event_id: i64, seeds: u6
             let fx = generate(event_id, &mut rng, mode);
             drop_event(engine, event_id).await;
             load(engine, &fx).await;
-            forget_time_id_shape(REGION, event_id);
             assert_eq!(
-                time_ids_are_timestamps(engine, REGION, event_id)
+                time_ids_are_timestamps(engine, engine.conn(), event_id)
                     .await
                     .unwrap(),
                 mode == IdMode::Timestamp
@@ -962,7 +960,6 @@ async fn run_equivalence(engine: &DatabaseEngine, first_event_id: i64, seeds: u6
                 check_user_lookups(engine, &fx, &mut rng).await;
             }
             drop_event(engine, event_id).await;
-            forget_time_id_shape(REGION, event_id);
             event_id += 1;
         }
     }

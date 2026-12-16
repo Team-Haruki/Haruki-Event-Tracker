@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::time::Instant;
 
 use crate::config::RealtimeConfig;
@@ -23,6 +23,8 @@ pub struct RealtimeSettings {
     pub ws_ping_interval: Duration,
     /// A socket silent (no frame, pong included) for this long is closed.
     pub ws_idle_timeout: Duration,
+    pub ws_max_connections: usize,
+    pub ws_max_subscriptions_per_connection: usize,
 }
 
 impl Default for RealtimeSettings {
@@ -50,6 +52,8 @@ impl From<&RealtimeConfig> for RealtimeSettings {
             online_broadcast_interval: Duration::from_secs(config.online_broadcast_interval_secs),
             ws_ping_interval: Duration::from_secs(config.ws_ping_interval_secs),
             ws_idle_timeout: Duration::from_secs(config.ws_idle_timeout_secs),
+            ws_max_connections: config.ws_max_connections,
+            ws_max_subscriptions_per_connection: config.ws_max_subscriptions_per_connection,
         }
     }
 }
@@ -93,6 +97,7 @@ struct Inner {
     online_total: AtomicUsize,
     online_by_topic: Mutex<HashMap<RealtimeTopic, usize>>,
     settings: RealtimeSettings,
+    connections: Arc<Semaphore>,
     push_throttle: StdMutex<HashMap<RealtimeTopic, TopicThrottle>>,
     /// Topics whose `online` count changed since the last broadcast, and
     /// whether a delayed flush of them is already scheduled.
@@ -107,7 +112,6 @@ struct Inner {
 struct TopicThrottle {
     last_sent_at: Instant,
     pending: Option<(i64, Option<i64>)>,
-    trailing_scheduled: bool,
 }
 
 impl Default for RealtimeHub {
@@ -139,6 +143,9 @@ impl RealtimeHub {
                 online_total: AtomicUsize::new(0),
                 online_by_topic: Mutex::new(HashMap::new()),
                 settings,
+                connections: Arc::new(Semaphore::new(
+                    settings.ws_max_connections.min(Semaphore::MAX_PERMITS),
+                )),
                 push_throttle: StdMutex::new(HashMap::new()),
                 online_dirty: StdMutex::new(HashSet::new()),
                 online_flush_scheduled: AtomicBool::new(false),
@@ -152,6 +159,10 @@ impl RealtimeHub {
 
     pub fn subscribe(&self) -> broadcast::Receiver<RealtimeMessage> {
         self.inner.tx.subscribe()
+    }
+
+    pub(crate) fn try_reserve_connection(&self) -> Option<OwnedSemaphorePermit> {
+        self.inner.connections.clone().try_acquire_owned().ok()
     }
 
     pub fn connection_opened(&self) -> usize {
@@ -217,20 +228,18 @@ impl RealtimeHub {
             return;
         }
 
-        let now = Instant::now();
         let trailing_deadline = {
             let mut throttle = self
                 .inner
                 .push_throttle
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
             match throttle.get_mut(&topic) {
                 Some(state) if now.duration_since(state.last_sent_at) < interval => {
-                    state.pending = Some((timestamp, version));
-                    if state.trailing_scheduled {
+                    if state.pending.replace((timestamp, version)).is_some() {
                         return;
                     }
-                    state.trailing_scheduled = true;
                     Some(state.last_sent_at + interval)
                 }
                 Some(state) => {
@@ -244,7 +253,6 @@ impl RealtimeHub {
                         TopicThrottle {
                             last_sent_at: now,
                             pending: None,
-                            trailing_scheduled: false,
                         },
                     );
                     None
@@ -272,7 +280,11 @@ impl RealtimeHub {
                         let Some(state) = throttle.get_mut(&topic) else {
                             return;
                         };
-                        state.trailing_scheduled = false;
+                        // An immediate push can start a new window before this
+                        // task gets CPU time. Its pending update has its own timer.
+                        if state.last_sent_at + interval != deadline {
+                            return;
+                        }
                         let pending = state.pending.take();
                         if pending.is_some() {
                             state.last_sent_at = Instant::now();
@@ -393,6 +405,35 @@ mod tests {
         // No stray trailing push follows.
         tokio::time::advance(Duration::from_secs(6)).await;
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_timer_cannot_send_the_next_windows_update_early() {
+        let interval = Duration::from_secs(5);
+        let hub = RealtimeHub::with_min_push_interval(interval);
+        let topic = RealtimeTopic::new(SekaiServerRegion::Jp, 7);
+        let mut receiver = hub.subscribe();
+        hub.notify_update(topic.clone(), 1, Some(11));
+        hub.notify_update(topic.clone(), 2, Some(12));
+        assert_eq!(expect_updated(receiver.try_recv().unwrap()).1, 1);
+
+        // Move the clock past the deadline without letting the timer task run.
+        let mut advance = std::pin::pin!(tokio::time::advance(interval));
+        let _ = futures::poll!(&mut advance);
+        hub.notify_update(topic.clone(), 3, Some(13));
+        hub.notify_update(topic.clone(), 4, None);
+        assert_eq!(expect_updated(receiver.try_recv().unwrap()).1, 3);
+
+        assert!(
+            tokio::time::timeout(interval / 2, receiver.recv())
+                .await
+                .is_err()
+        );
+        let last = tokio::time::timeout(interval, receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expect_versioned(last), ((topic, 4), None));
     }
 
     fn expect_online(msg: RealtimeMessage) -> (RealtimeTopic, usize, usize) {

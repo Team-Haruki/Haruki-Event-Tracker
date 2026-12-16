@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use tokio::time::Instant;
 
 use sea_orm::{ConnectOptions, Database, DatabaseBackend, DatabaseConnection, DbErr};
 
@@ -17,8 +18,7 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-connection prepared-statement cache (sqlx default 100). Every cached
 /// statement pins a server-side plan; 32 covers the hot statement set.
 const DEFAULT_STATEMENT_CACHE_CAPACITY: u32 = 32;
-/// Writer flush cap: one hot flush is 6–7 round trips, so 5 s only fires
-/// when the link or the primary is actually stuck.
+/// PostgreSQL writer flush cap, including legacy multi-statement writes.
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the pool is used, which decides the liveness policy.
@@ -41,9 +41,20 @@ pub enum EngineError {
     Connect(#[source] DbErr),
 }
 
+// Repairs can align a legacy table while a reader stays online.
+pub(crate) const LEGACY_RECHECK: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy)]
+enum TimeIdAlignment {
+    Timestamps,
+    Legacy(Instant),
+}
+
 pub struct DatabaseEngine {
     conn: DatabaseConnection,
     backend: DatabaseBackend,
+    /// Explicit opt-in only. A reopened file can retain WAL without our cache settings.
+    pub(super) sqlite_wal: bool,
     /// Set on cluster readers: the database may be a streaming replica, so
     /// lazy migrations must never issue DDL/DML through this engine.
     read_only: bool,
@@ -51,7 +62,7 @@ pub struct DatabaseEngine {
     write_timeout: Option<Duration>,
     /// Per event: whether every `event_<id>_time_id` row has
     /// `time_id == timestamp` (see `time_id_alignment`).
-    time_id_alignment: Mutex<HashMap<i64, bool>>,
+    time_id_alignment: Mutex<HashMap<i64, TimeIdAlignment>>,
 }
 
 impl DatabaseEngine {
@@ -65,6 +76,14 @@ impl DatabaseEngine {
         let conn = Database::connect(opts)
             .await
             .map_err(EngineError::Connect)?;
+        #[cfg(feature = "write-timing")]
+        let conn = if backend == DatabaseBackend::Sqlite {
+            let mut conn = conn;
+            conn.set_metric_callback(|info| super::write_timing::statement(info.elapsed));
+            conn
+        } else {
+            conn
+        };
         let write_timeout = match role {
             EngineRole::Writer => writer_timeout(&cfg.write_timeout),
             EngineRole::Serving => None,
@@ -72,6 +91,7 @@ impl DatabaseEngine {
         Ok(Self {
             conn,
             backend,
+            sqlite_wal: backend == DatabaseBackend::Sqlite && cfg.sqlite_wal,
             read_only: false,
             write_timeout,
             time_id_alignment: Mutex::new(HashMap::new()),
@@ -99,24 +119,32 @@ impl DatabaseEngine {
         self
     }
 
-    /// Cached answer to "does every `event_<id>_time_id` row satisfy
-    /// `time_id == timestamp`?" — `None` until the writer probes the table.
-    /// Only this process writes the table once it is tracking, so the
-    /// answer cannot change underneath a running writer (a legacy table
-    /// stays legacy until `repair-time-ids` runs, and that is a restart).
+    /// Readers and writers of this database share a verdict per event.
     pub fn time_id_alignment(&self, event_id: i64) -> Option<bool> {
-        self.time_id_alignment
+        let alignment = self
+            .time_id_alignment
             .lock()
-            .expect("time_id alignment cache poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&event_id)
-            .copied()
+            .copied()?;
+        match alignment {
+            TimeIdAlignment::Timestamps => Some(true),
+            TimeIdAlignment::Legacy(checked) => {
+                (checked.elapsed() < LEGACY_RECHECK).then_some(false)
+            }
+        }
     }
 
     pub fn set_time_id_alignment(&self, event_id: i64, aligned: bool) {
+        let alignment = if aligned {
+            TimeIdAlignment::Timestamps
+        } else {
+            TimeIdAlignment::Legacy(Instant::now())
+        };
         self.time_id_alignment
             .lock()
-            .expect("time_id alignment cache poisoned")
-            .insert(event_id, aligned);
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(event_id, alignment);
     }
 
     pub fn conn(&self) -> &DatabaseConnection {
@@ -132,6 +160,7 @@ impl DatabaseEngine {
         Self {
             conn,
             backend,
+            sqlite_wal: false,
             read_only: false,
             write_timeout: None,
             time_id_alignment: Mutex::new(HashMap::new()),
@@ -174,7 +203,29 @@ fn connect_options(cfg: &DbConfig, role: EngineRole) -> ConnectOptions {
         .unwrap_or(DEFAULT_STATEMENT_CACHE_CAPACITY) as usize;
     opts.map_sqlx_postgres_opts(move |o| o.statement_cache_capacity(cache));
     opts.map_sqlx_mysql_opts(move |o| o.statement_cache_capacity(cache));
-    opts.map_sqlx_sqlite_opts(move |o| o.statement_cache_capacity(cache));
+    let sqlite_wal = cfg.sqlite_wal;
+    #[cfg(feature = "write-timing")]
+    opts.map_sqlx_sqlite_pool_opts(|pool| {
+        pool.before_acquire(|_, _| {
+            super::write_timing::acquired();
+            Box::pin(async { Ok(true) })
+        })
+    });
+    opts.map_sqlx_sqlite_opts(move |o| {
+        use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+        let o = o.statement_cache_capacity(cache);
+        if sqlite_wal {
+            // A ranking batch dirties hundreds of index pages. Amortize
+            // checkpoints over more batches while still syncing every commit.
+            o.journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Full)
+                .pragma("wal_autocheckpoint", "4096")
+                // Keep a typical 2,000-row flush's dirty pages until commit.
+                .pragma("cache_size", "-4096")
+        } else {
+            o
+        }
+    });
     opts
 }
 
@@ -300,6 +351,65 @@ mod tests {
             Some(Some(Duration::from_secs(1800)))
         );
         assert_eq!(opts.get_max_connections(), Some(6));
+    }
+
+    #[tokio::test]
+    async fn sqlite_wal_is_opt_in_keeps_full_sync_and_survives_reopen() {
+        use sea_orm::{ConnectionTrait, Statement};
+        let path = std::env::temp_dir().join(format!("het-{}.sqlite", rand::random::<u64>()));
+        std::fs::File::create_new(&path).unwrap();
+        for (enabled, expected) in [(false, "delete"), (true, "wal"), (false, "wal")] {
+            let cfg = DbConfig {
+                dialect: "sqlite".into(),
+                dsn: format!("sqlite://{}", path.display()),
+                sqlite_wal: enabled,
+                max_open_conns: 1,
+                ..Default::default()
+            };
+            let engine = DatabaseEngine::connect(&cfg, EngineRole::Serving)
+                .await
+                .unwrap();
+            assert_eq!(engine.sqlite_wal, enabled);
+            let row = engine
+                .conn()
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "SELECT journal_mode, synchronous FROM pragma_journal_mode, pragma_synchronous",
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get::<String>("", "journal_mode").unwrap(), expected);
+            let pages = engine
+                .conn()
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "PRAGMA wal_autocheckpoint",
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get_by_index::<i64>(0)
+                .unwrap();
+            assert_eq!(pages, if enabled { 4096 } else { 1000 });
+            if enabled {
+                assert_eq!(row.try_get::<i64>("", "synchronous").unwrap(), 2);
+            }
+            let cache = engine
+                .conn()
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "PRAGMA cache_size",
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get_by_index::<i64>(0)
+                .unwrap();
+            assert_eq!(cache, if enabled { -4096 } else { -2000 });
+            engine.close().await.unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

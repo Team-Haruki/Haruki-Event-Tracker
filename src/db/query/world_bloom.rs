@@ -13,10 +13,10 @@ use crate::db::entity::{event_users, time_id, world_bloom};
 use crate::db::query::keys::col_in_keys;
 use crate::db::query::user::{PublicUserIdMode, user_key_lookup};
 use crate::db::table_name::{TableKind, intern};
-use crate::model::api::RecordedWorldBloomRankingSchema;
 use crate::model::enums::SekaiServerRegion;
+use crate::model::ranking::RecordedWorldBloomRankingSchema;
 
-pub(crate) fn wl_select(event_id: i64, mode: PublicUserIdMode) -> SelectStatement {
+pub(super) fn wl_select(event_id: i64, mode: PublicUserIdMode) -> SelectStatement {
     let wl_tbl = Alias::new(intern(TableKind::WorldBloom, event_id));
     let time_tbl = Alias::new(intern(TableKind::TimeId, event_id));
     let users_tbl = Alias::new(intern(TableKind::EventUsers, event_id));
@@ -56,7 +56,7 @@ pub(crate) fn wl_select(event_id: i64, mode: PublicUserIdMode) -> SelectStatemen
         .to_owned()
 }
 
-#[tracing::instrument(skip(engine), fields(event_id, user_id = %user_id, character_id))]
+#[tracing::instrument(skip(engine, user_id), fields(event_id, character_id))]
 pub async fn fetch_latest_world_bloom_ranking(
     engine: &DatabaseEngine,
     event_id: i64,
@@ -87,7 +87,7 @@ pub async fn fetch_latest_world_bloom_ranking(
 
 /// A player's whole chapter history, oldest first, through the trace query
 /// (see `ranking::fetch_all_rankings`).
-#[tracing::instrument(skip(engine), fields(event_id, user_id = %user_id, character_id))]
+#[tracing::instrument(skip(engine, user_id), fields(event_id, character_id))]
 pub async fn fetch_all_world_bloom_rankings(
     engine: &DatabaseEngine,
     region: SekaiServerRegion,
@@ -109,14 +109,16 @@ pub async fn fetch_all_world_bloom_rankings(
     Ok(rows
         .into_iter()
         .map(|row| match row {
-            crate::model::api::RecordedRankData::WorldBloom(row) => row,
-            crate::model::api::RecordedRankData::Normal(row) => RecordedWorldBloomRankingSchema {
-                timestamp: row.timestamp,
-                user_id: row.user_id,
-                score: row.score,
-                rank: row.rank,
-                character_id: Some(character_id),
-            },
+            crate::model::ranking::RecordedRankData::WorldBloom(row) => row,
+            crate::model::ranking::RecordedRankData::Normal(row) => {
+                RecordedWorldBloomRankingSchema {
+                    timestamp: row.timestamp,
+                    user_id: row.user_id,
+                    score: row.score,
+                    rank: row.rank,
+                    character_id: Some(character_id),
+                }
+            }
         })
         .collect())
 }

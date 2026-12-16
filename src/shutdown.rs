@@ -1,13 +1,5 @@
-//! Graceful shutdown order: scheduler → trackers → AppState → DB engines.
-//! `DatabaseEngine` (and the underlying sqlx pool) closes its connections
-//! via `Drop`, so we don't need exclusive ownership to clean up — letting
-//! the last `Arc` go out of scope is enough.
-//!
-//! Note: `tokio_cron_scheduler::JobScheduler::shutdown()` does *not*
-//! release the `Arc` clones it holds inside its job closures, so we
-//! cannot rely on `Arc::try_unwrap` to ever succeed for engines that
-//! tracker daemons reference. The previous version tried to and always
-//! emitted `engine still has live refs` warnings — that path is gone.
+//! Cancel background services, stop scheduling, then drain each tracker
+//! under its tick lock before releasing application and database handles.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,15 +12,62 @@ use crate::db::engine::DatabaseEngine;
 use crate::model::enums::SekaiServerRegion;
 use crate::tracker::daemon::HarukiEventTracker;
 
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+/// Long-running, cancellation-safe services only. Database writes are
+/// owned by the tracker lock and must run to completion.
+#[derive(Default)]
+pub(crate) struct BackgroundTasks {
+    stop: CancellationToken,
+    tasks: JoinSet<()>,
+}
+
+impl BackgroundTasks {
+    pub(crate) fn spawn(&mut self, work: impl Future<Output = ()> + Send + 'static) {
+        let stop = self.stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {},
+                _ = work => {},
+            }
+        });
+    }
+
+    pub(crate) async fn stop(mut self) -> bool {
+        self.stop.cancel();
+        let mut ok = true;
+        while let Some(result) = self.tasks.join_next().await {
+            if let Err(err) = result {
+                ok = false;
+                tracing::error!(%err, "background task failed");
+            }
+        }
+        ok
+    }
+}
+
 pub async fn run(
     scheduler: Option<JobScheduler>,
     trackers: HashMap<SekaiServerRegion, Arc<Mutex<HarukiEventTracker>>>,
     dbs: HashMap<SekaiServerRegion, Arc<DatabaseEngine>>,
     state: AppState,
 ) {
+    drain(scheduler, trackers, dbs, state).await;
+}
+
+pub(crate) async fn drain(
+    scheduler: Option<JobScheduler>,
+    trackers: HashMap<SekaiServerRegion, Arc<Mutex<HarukiEventTracker>>>,
+    dbs: HashMap<SekaiServerRegion, Arc<DatabaseEngine>>,
+    state: AppState,
+) -> bool {
+    let mut ok = true;
     if let Some(mut scheduler) = scheduler {
         tracing::info!("shutting down scheduler");
         if let Err(err) = scheduler.shutdown().await {
+            ok = false;
             tracing::error!(%err, "scheduler shutdown failed");
         }
     }
@@ -37,12 +76,16 @@ pub async fn run(
     // samples too.
     for (server, tracker) in &trackers {
         tracing::debug!(%server, "flushing tracker before shutdown");
-        tracker.lock().await.flush_on_shutdown().await;
+        if let Err(err) = tracker.lock().await.stop_and_flush().await {
+            ok = false;
+            tracing::error!(%server, %err, "shutdown flush failed after retry; buffered samples lost");
+        }
     }
     drop(trackers);
     drop(state);
     drop(dbs);
-    tracing::info!("shutdown complete");
+    tracing::info!(ok, "shutdown complete");
+    ok
 }
 
 /// Resolves once SIGINT or SIGTERM is observed (Ctrl+C on Windows).
@@ -69,10 +112,10 @@ pub async fn signal() {
 mod tests {
     use super::*;
     use crate::api::limiter::ApiQueryLimiter;
-    use crate::api::realtime::RealtimeHub;
     use crate::api::ws_ticket::WsTicketStore;
     use crate::config::ApiQueryConfig;
     use crate::privacy::UidAnonymizer;
+    use crate::realtime::RealtimeHub;
 
     #[tokio::test]
     async fn shuts_down_without_scheduler_or_trackers() {

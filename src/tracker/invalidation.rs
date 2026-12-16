@@ -8,7 +8,7 @@
 
 use redis::aio::ConnectionManager;
 
-use crate::api::cache::{abort_event_update, begin_event_update, finish_event_update};
+use crate::cache_epoch::{abort_event_update, begin_event_update, finish_event_update};
 use crate::cluster::UpdateBus;
 use crate::db::engine::DatabaseEngine;
 use crate::db::replication::current_wal_lsn;
@@ -59,6 +59,26 @@ impl CacheInvalidation {
         lsn: Option<String>,
         message: &str,
     ) -> Option<i64> {
+        self.finish_at(
+            server,
+            event_id,
+            db,
+            lsn,
+            chrono::Utc::now().timestamp(),
+            message,
+        )
+        .await
+    }
+
+    pub(super) async fn finish_at(
+        &mut self,
+        server: SekaiServerRegion,
+        event_id: i64,
+        db: &DatabaseEngine,
+        lsn: Option<String>,
+        timestamp: i64,
+        message: &str,
+    ) -> Option<i64> {
         match self {
             Self::Disabled => None,
             Self::LocalRedis(conn) => match finish_event_update(conn, server, event_id).await {
@@ -79,7 +99,7 @@ impl CacheInvalidation {
                         }
                     },
                 };
-                let seq = bus.publish(server, event_id, chrono::Utc::now().timestamp(), lsn);
+                let seq = bus.publish(server, event_id, timestamp, lsn);
                 tracing::debug!(%server, event_id, seq, "published cluster update");
                 None
             }
@@ -113,16 +133,18 @@ mod tests {
         assert!(event.lsn.is_none());
 
         // A flush that read its own WAL position hands it through as-is.
-        inv.finish(
+        inv.finish_at(
             SekaiServerRegion::Jp,
             1,
             &engine,
             Some("0/1A2B3C".into()),
+            1234,
             "x",
         )
         .await;
         let event = rx.try_recv().unwrap();
         assert_eq!(event.lsn.as_deref(), Some("0/1A2B3C"));
+        assert_eq!(event.timestamp, 1234);
 
         assert_eq!(
             CacheInvalidation::from_parts(None, Some(UpdateBus::new()))

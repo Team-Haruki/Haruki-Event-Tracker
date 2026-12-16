@@ -50,7 +50,10 @@ impl IntoResponse for ApiError {
             ApiError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = Json(ErrorBody {
-            error: self.to_string(),
+            error: match self {
+                ApiError::Db(_) => "database error".into(),
+                other => other.to_string(),
+            },
         });
         (status, body).into_response()
     }

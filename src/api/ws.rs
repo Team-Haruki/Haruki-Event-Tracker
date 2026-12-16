@@ -4,10 +4,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::ConnectInfo;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -17,12 +16,11 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tower::ServiceExt;
 
-use crate::api::access_log::ProxyTrust;
-use crate::api::handler::private::PrivateSubject;
-use crate::api::realtime::{RealtimeMessage, RealtimeTopic};
-use crate::api::router::web_v2_routes;
-use crate::api::state::AppState;
-use crate::api::ws_ticket::{peer_from_connect_info, resolve_trusted_subject, unauthorized};
+pub use crate::api::identity::resolve_oathkeeper_subject;
+use crate::api::identity::{PrivateSubject, unauthorized};
+use crate::api::state::SocketState;
+use crate::realtime::{RealtimeMessage, RealtimeTopic};
+
 use crate::model::enums::SekaiServerRegion;
 
 /// Client frames are small JSON commands; anything larger is a mistake or
@@ -34,16 +32,6 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// for a slot before the socket answers 429.
 const MAX_INFLIGHT_PROXY: usize = 4;
 const MAX_QUEUED_PROXY: usize = 64;
-
-const OATHKEEPER_SUBJECT_HEADERS: &[&str] = &[
-    "x-user-id",
-    "x-authenticated-userid",
-    "x-authenticated-user-id",
-    "x-oathkeeper-subject",
-    "x-ory-subject",
-    "x-kratos-identity-id",
-    "x-user",
-];
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,57 +110,37 @@ struct OnlinePayload {
 }
 
 pub async fn connect(
-    State((state, trust)): State<(AppState, Arc<ProxyTrust>)>,
-    connect_info: ConnectInfo<std::net::SocketAddr>,
-    headers: HeaderMap,
+    State((state, router)): State<(SocketState, Router)>,
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    let subject = if query.ticket.trim().is_empty() {
-        if cfg!(debug_assertions) {
-            resolve_trusted_subject(&headers, &trust, peer_from_connect_info(connect_info))
-        } else {
-            None
-        }
-    } else {
-        state
-            .ws_tickets()
-            .consume(&query.ticket)
-            .await
-            .map(|ticket| ticket.subject)
+    let Some(permit) = state.realtime.try_reserve_connection() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "websocket connection limit reached",
+        )
+            .into_response();
     };
-    let Some(subject) = subject else {
+    let Some(ticket) = state.tickets.consume(&query.ticket).await else {
         return unauthorized().into_response();
     };
 
     ws.read_buffer_size(READ_BUFFER_BYTES)
         .max_message_size(MAX_MESSAGE_BYTES)
         .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, trust, subject))
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            handle_socket(socket, state.realtime, router, ticket.subject).await;
+        })
         .into_response()
 }
 
 async fn handle_socket(
     mut socket: WebSocket,
-    state: AppState,
-    trust: Arc<ProxyTrust>,
+    hub: crate::realtime::RealtimeHub,
+    router: Router,
     subject: String,
 ) {
-    // The routing table and middleware stack are identical for every
-    // connection; build them once and hand out cheap clones.
-    static WS_ROUTER: std::sync::OnceLock<Router> = std::sync::OnceLock::new();
-    let router = WS_ROUTER
-        .get_or_init(|| {
-            Router::new()
-                .merge(web_v2_routes(trust.clone()))
-                .with_state(state.clone())
-                .layer(axum::middleware::from_fn_with_state(
-                    trust.clone(),
-                    crate::api::access_log::log,
-                ))
-        })
-        .clone();
-    let hub = state.realtime().clone();
     let settings = *hub.settings();
     let mut rx = hub.subscribe();
     let mut topics: HashSet<RealtimeTopic> = HashSet::new();
@@ -221,7 +189,7 @@ async fn handle_socket(
                     ClientAction::Reply(reply) => Some(reply),
                     ClientAction::Proxy(request) => proxy.submit(request),
                     ClientAction::Pong(payload) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
+                        if send_frame(&mut socket, Message::Pong(payload)).await.is_err() {
                             break;
                         }
                         None
@@ -237,7 +205,7 @@ async fn handle_socket(
             }
             reply = proxy.next_reply(), if proxy.has_inflight() => {
                 if let Some(text) = reply
-                    && socket.send(Message::Text(text.into())).await.is_err()
+                    && send_frame(&mut socket, Message::Text(text.into())).await.is_err()
                 {
                     break;
                 }
@@ -263,7 +231,7 @@ async fn handle_socket(
                     tracing::debug!("websocket idle; closing");
                     break;
                 }
-                if socket.send(Message::Ping(Bytes::new())).await.is_err() {
+                if send_frame(&mut socket, Message::Ping(Bytes::new())).await.is_err() {
                     break;
                 }
             }
@@ -403,7 +371,7 @@ enum ClientAction {
 }
 
 async fn handle_client_message(
-    hub: &crate::api::realtime::RealtimeHub,
+    hub: &crate::realtime::RealtimeHub,
     topics: &mut HashSet<RealtimeTopic>,
     message: Message,
 ) -> ClientAction {
@@ -507,7 +475,7 @@ async fn handle_realtime_message(
 }
 
 async fn classify_text_request(
-    hub: &crate::api::realtime::RealtimeHub,
+    hub: &crate::realtime::RealtimeHub,
     topics: &mut HashSet<RealtimeTopic>,
     text: &str,
 ) -> ClientAction {
@@ -542,7 +510,7 @@ async fn classify_text_request(
 #[cfg(test)]
 async fn handle_text_request(
     router: &Router,
-    hub: &crate::api::realtime::RealtimeHub,
+    hub: &crate::realtime::RealtimeHub,
     topics: &mut HashSet<RealtimeTopic>,
     subject: &str,
     text: &str,
@@ -557,7 +525,7 @@ async fn handle_text_request(
 }
 
 async fn unsubscribe_topic(
-    hub: &crate::api::realtime::RealtimeHub,
+    hub: &crate::realtime::RealtimeHub,
     topics: &mut HashSet<RealtimeTopic>,
     request: WsRequest,
 ) -> WsResponse {
@@ -587,7 +555,7 @@ async fn unsubscribe_topic(
 }
 
 async fn subscribe_topic(
-    hub: &crate::api::realtime::RealtimeHub,
+    hub: &crate::realtime::RealtimeHub,
     topics: &mut HashSet<RealtimeTopic>,
     request: WsRequest,
 ) -> WsResponse {
@@ -598,6 +566,15 @@ async fn subscribe_topic(
         return WsResponse::error(&request.id, StatusCode::BAD_REQUEST, "eventId is required");
     };
     let topic = RealtimeTopic::new(server, event_id);
+    if !topics.contains(&topic)
+        && topics.len() >= hub.settings().ws_max_subscriptions_per_connection
+    {
+        return WsResponse::error(
+            &request.id,
+            StatusCode::TOO_MANY_REQUESTS,
+            "websocket subscription limit reached",
+        );
+    }
     if topics.insert(topic.clone()) {
         hub.add_topic_subscription(topic.clone()).await;
     }
@@ -639,7 +616,7 @@ async fn handle_proxy_request(router: &Router, request: WsRequest, subject: &str
     let response = match router.clone().oneshot(http_request).await {
         Ok(response) => response,
         Err(err) => {
-            tracing::error!(%err, path = %request.path, "websocket proxy request failed");
+            tracing::error!(%err, "websocket proxy request failed");
             return WsResponse::error(
                 &request.id,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -652,7 +629,7 @@ async fn handle_proxy_request(router: &Router, request: WsRequest, subject: &str
     let body = match axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024).await {
         Ok(body) => body,
         Err(err) => {
-            tracing::error!(%err, path = %request.path, "websocket proxy body read failed");
+            tracing::error!(%err, "websocket proxy body read failed");
             return WsResponse::error(
                 &request.id,
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -697,23 +674,8 @@ fn splice_success(id: &str, status: StatusCode, body: &[u8]) -> Option<String> {
     Some(text)
 }
 
-pub fn resolve_oathkeeper_subject(headers: &HeaderMap) -> Option<String> {
-    for name in OATHKEEPER_SUBJECT_HEADERS {
-        if let Some(value) = headers
-            .get(*name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            return Some(value.to_owned());
-        }
-    }
-
-    None
-}
-
 async fn send_reply(socket: &mut WebSocket, reply: WsReply) -> Result<(), axum::Error> {
-    socket.send(Message::Text(reply.into_text().into())).await
+    send_frame(socket, Message::Text(reply.into_text().into())).await
 }
 
 impl WsReply {
@@ -739,7 +701,13 @@ async fn send_event(socket: &mut WebSocket, event: &WsEvent<'_>) -> Result<(), a
             return Ok(());
         }
     };
-    socket.send(Message::Text(text.into())).await
+    send_frame(socket, Message::Text(text.into())).await
+}
+
+async fn send_frame(socket: &mut WebSocket, message: Message) -> Result<(), axum::Error> {
+    tokio::time::timeout(Duration::from_secs(10), socket.send(message))
+        .await
+        .map_err(axum::Error::new)?
 }
 
 fn is_allowed_event_path(path: &str) -> bool {
@@ -775,18 +743,20 @@ impl WsResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::access_log::ProxyTrust;
     use crate::api::limiter::ApiQueryLimiter;
-    use crate::api::realtime::RealtimeHub;
+    use crate::api::router::{build_router, web_v2_routes};
     use crate::api::state::AppState;
     use crate::api::ws_ticket::WsTicketStore;
     use crate::config::ApiQueryConfig;
     use crate::privacy::UidAnonymizer;
+    use crate::realtime::RealtimeHub;
     use axum::Json;
+    use axum::http::HeaderMap;
     use axum::routing::get;
     use futures::{SinkExt, StreamExt};
     use serde_json::json;
     use std::collections::HashMap;
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::protocol::Message as ClientMessage;
 
     #[derive(Debug, Deserialize)]
@@ -846,7 +816,7 @@ mod tests {
     async fn serve(state: AppState) -> std::net::SocketAddr {
         let (trust, invalid) = ProxyTrust::from_config(false, &[], "X-Forwarded-For", 1.0, 1000);
         assert!(invalid.is_empty());
-        let app = Router::new().route("/ws", get(connect).with_state((state, Arc::new(trust))));
+        let app = build_router(state, Arc::new(trust));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -862,14 +832,13 @@ mod tests {
 
     async fn connect_as(
         address: std::net::SocketAddr,
+        state: &AppState,
         subject: &str,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
     {
-        let mut request = format!("ws://{address}/ws").into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("x-oathkeeper-subject", subject.parse().unwrap());
-        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let ticket = state.ws_tickets().issue(subject.to_owned()).await.unwrap();
+        let url = format!("ws://{address}/ws?ticket={}", ticket.ticket);
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         socket
     }
 
@@ -967,23 +936,36 @@ mod tests {
         // Dropping the pool aborts what is in flight.
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn keepalive_resets_the_idle_deadline_on_each_frame() {
+        let mut live = super::Keepalive::new(Duration::from_millis(40), Duration::from_millis(100));
+        live.tick().await;
+        live.saw_frame();
+        tokio::time::advance(Duration::from_millis(99)).await;
+        assert!(!live.idle());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(live.idle());
+        live.saw_frame();
+        assert!(!live.idle());
+    }
+
     #[tokio::test]
     async fn keepalive_pings_responsive_sockets_and_closes_silent_ones() {
-        use crate::api::realtime::RealtimeSettings;
+        use crate::realtime::RealtimeSettings;
         let state = state_with(RealtimeHub::with_settings(RealtimeSettings {
-            ws_ping_interval: Duration::from_millis(40),
-            ws_idle_timeout: Duration::from_millis(100),
+            ws_ping_interval: Duration::from_millis(80),
+            ws_idle_timeout: Duration::from_secs(1),
             ..RealtimeSettings::immediate()
         }));
         let hub = state.realtime().clone();
-        let address = serve(state).await;
+        let address = serve(state.clone()).await;
 
         // A client that keeps reading answers pings (tokio-tungstenite
         // does so on read) and stays connected well past the idle timeout.
-        let mut alive = connect_as(address, "alive").await;
+        let mut alive = connect_as(address, &state, "alive").await;
         assert_eq!(next_json(&mut alive).await["type"].as_str(), Some("ready"));
         let mut pings = 0;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout_at(deadline, alive.next()).await {
                 Ok(Some(Ok(ClientMessage::Ping(_)))) => pings += 1,
@@ -1012,9 +994,16 @@ mod tests {
         });
 
         // A client that never reads never pongs; the server drops it.
-        let mut silent = connect_as(address, "silent").await;
+        let mut silent = connect_as(address, &state, "silent").await;
         assert_eq!(hub.total_online(), 2);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Reading the silent socket too early would answer a queued ping.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub.total_online() == 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("silent client stayed online");
         let mut closed = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -1028,18 +1017,18 @@ mod tests {
             }
         }
         assert!(closed, "silent socket was not closed");
-        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(hub.total_online(), 1);
         assert!(!alive_closed.load(std::sync::atomic::Ordering::SeqCst));
         alive_task.abort();
+        let _ = alive_task.await;
     }
 
     #[tokio::test]
     async fn lagged_receivers_resync_their_subscribed_topics() {
         let state = state();
         let hub = state.realtime().clone();
-        let address = serve(state).await;
-        let mut socket = connect_as(address, "viewer").await;
+        let address = serve(state.clone()).await;
+        let mut socket = connect_as(address, &state, "viewer").await;
         assert_eq!(next_json(&mut socket).await["type"].as_str(), Some("ready"));
         socket
             .send(ClientMessage::Text(
@@ -1089,7 +1078,7 @@ mod tests {
     #[tokio::test]
     async fn text_requests_manage_topics_and_ping() {
         let router = router();
-        let hub = crate::api::realtime::RealtimeHub::new();
+        let hub = crate::realtime::RealtimeHub::new();
         let mut topics = HashSet::new();
         hub.connection_opened();
 
@@ -1199,7 +1188,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_requests_validate_paths_status_and_json() {
         let router = router();
-        let hub = crate::api::realtime::RealtimeHub::new();
+        let hub = crate::realtime::RealtimeHub::new();
         let mut topics = HashSet::new();
 
         let ok = handle_text_request(
@@ -1294,7 +1283,8 @@ mod tests {
                         );
                         let (trust, _) =
                             ProxyTrust::from_config(false, &[], "X-Forwarded-For", 1.0, 1000);
-                        let router = web_v2_routes(Arc::new(trust)).with_state(state);
+                        let router =
+                            web_v2_routes(&state, Arc::new(trust)).with_state(state.clone());
                         let base = format!("/api/v2/web/events/jp/{NORMAL_EVENT}/leaderboards");
                         let wb = format!(
                             "/api/v2/web/events/jp/{WORLD_BLOOM_EVENT}/leaderboards/world-bloom/17"
@@ -1420,10 +1410,7 @@ mod tests {
         let hub = state.realtime().clone();
         let (trust, invalid) = ProxyTrust::from_config(false, &[], "X-Forwarded-For", 1.0, 1000);
         assert!(invalid.is_empty());
-        let app = Router::new().route(
-            "/ws",
-            get(connect).with_state((state.clone(), Arc::new(trust))),
-        );
+        let app = build_router(state.clone(), Arc::new(trust));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1435,11 +1422,7 @@ mod tests {
             .unwrap();
         });
 
-        let mut request = format!("ws://{address}/ws").into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("x-oathkeeper-subject", "identity-1".parse().unwrap());
-        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let mut socket = connect_as(address, &state, "identity-1").await;
         let ready = next_json(&mut socket).await;
         assert_eq!(ready["type"].as_str(), Some("ready"));
 
@@ -1510,7 +1493,11 @@ mod tests {
         assert_eq!(unsubscribed["id"].as_str(), Some("unsub"));
         socket.close(None).await.unwrap();
 
-        let ticket = state.ws_tickets().issue("ticket-owner".into()).await;
+        let ticket = state
+            .ws_tickets()
+            .issue("ticket-owner".into())
+            .await
+            .unwrap();
         let url = format!("ws://{address}/ws?ticket={}", ticket.ticket);
         let (mut ticket_socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
         assert_eq!(

@@ -9,6 +9,7 @@
 //! Readers own reconnection; the writer keeps no per-peer state.
 
 pub mod subscriber;
+pub use crate::auth::{bearer_token, token_matches};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -180,31 +181,6 @@ impl ClusterLink {
     }
 }
 
-/// Constant-time bearer token check shared by the cloud group and the
-/// internal endpoints. Length differences leak nothing useful here (tokens
-/// are random and fixed-length in practice) but are still folded in.
-pub fn token_matches(candidate: &str, expected: &str) -> bool {
-    let a = candidate.as_bytes();
-    let b = expected.as_bytes();
-    let mut diff = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
-    }
-    diff == 0 && !expected.is_empty()
-}
-
-pub fn bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,25 +243,5 @@ mod tests {
         assert_eq!(status.last_seq, 9);
         assert_eq!(status.last_update_at, 123);
         assert_eq!(status.reconnects, 1);
-    }
-
-    #[test]
-    fn token_comparison_rejects_empty_and_mismatched() {
-        assert!(token_matches("abc", "abc"));
-        assert!(!token_matches("abc", "abd"));
-        assert!(!token_matches("ab", "abc"));
-        assert!(!token_matches("", ""));
-        let mut headers = axum::http::HeaderMap::new();
-        assert!(bearer_token(&headers).is_none());
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            "Bearer  tok ".parse().unwrap(),
-        );
-        assert_eq!(bearer_token(&headers), Some("tok"));
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            "Basic x".parse().unwrap(),
-        );
-        assert!(bearer_token(&headers).is_none());
     }
 }

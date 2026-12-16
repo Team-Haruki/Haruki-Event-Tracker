@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::api::cache::CacheTtl;
 use crate::api::error::ApiError;
 use crate::api::extract::{ApiAudience, prepare_audience_user_id_mode, resolve_region_engine};
-use crate::api::state::AppState;
+use crate::api::state::QueryState;
 use crate::db::engine::DatabaseEngine;
 use crate::db::query::growth::{
     fetch_ranking_score_growths, fetch_world_bloom_ranking_score_growths,
@@ -17,8 +17,7 @@ use crate::model::api::{
     RankSnapshotSchema, RankSnapshotsResponseSchema, RankingScoreGrowthSchema, WebRankingItemSchema,
 };
 
-use super::trace::hashed_subject;
-use super::util::{join_ranks, meta, rank_of_item, user_id_of_rank_data};
+use super::util::{join_ranks, meta, rank_of_item, user_cache_key, user_id_of_rank_data};
 
 pub(super) struct SnapshotBuildRequest {
     pub(super) ranks: Vec<i64>,
@@ -34,7 +33,7 @@ pub(super) struct SnapshotBuildRequest {
 }
 
 pub(super) async fn build_rank_snapshots_response(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
@@ -199,18 +198,34 @@ async fn fetch_snapshot_items(
 /// replaying the next flush. Callers put `as_of_time_id` into their own
 /// cache keys so a result is never served under another cut.
 pub(crate) async fn resolve_rank_cut(
-    state: &AppState,
+    state: &QueryState,
     server: &str,
     engine: &DatabaseEngine,
     event_id: i64,
     character_id: Option<i64>,
     at: Option<i64>,
 ) -> Result<RankSnapshotCut, ApiError> {
+    resolve_versioned_rank_cut(state, server, engine, event_id, character_id, at)
+        .await
+        .map(|(cut, _)| cut)
+}
+
+pub(crate) async fn resolve_versioned_rank_cut(
+    state: &QueryState,
+    server: &str,
+    engine: &DatabaseEngine,
+    event_id: i64,
+    character_id: Option<i64>,
+    at: Option<i64>,
+) -> Result<(RankSnapshotCut, Option<i64>), ApiError> {
     if at.is_some() {
-        return Ok(RankSnapshotCut {
-            at,
-            as_of_time_id: None,
-        });
+        return Ok((
+            RankSnapshotCut {
+                at,
+                as_of_time_id: None,
+            },
+            None,
+        ));
     }
     // Only a missing table (event not bootstrapped yet) reads as "no cut";
     // any other failure is an error and is never cached as unpinned.
@@ -221,28 +236,32 @@ pub(crate) async fn resolve_rank_cut(
             Err(err) => Err(ApiError::from(err)),
         }
     };
-    let as_of_time_id = match state.cache() {
+    let (as_of_time_id, epoch) = match state.cache() {
         Some(cache) => {
             let suffix = match character_id {
                 Some(character_id) => format!("rankCut:v1:wb:{character_id}"),
                 None => "rankCut:v1:total".to_owned(),
             };
-            cache
-                .get_or_fetch(
+            let (time_id, epoch): (Option<i64>, _) = cache
+                .get_or_fetch_versioned(
                     server,
                     event_id,
                     suffix,
                     cache.ttl(CacheTtl::LatestRank),
                     fetch,
                 )
-                .await?
+                .await?;
+            (time_id, time_id.and(epoch))
         }
-        None => fetch.await?,
+        None => (fetch.await?, None),
     };
-    Ok(RankSnapshotCut {
-        at: None,
-        as_of_time_id,
-    })
+    Ok((
+        RankSnapshotCut {
+            at: None,
+            as_of_time_id,
+        },
+        epoch,
+    ))
 }
 
 /// The rank `user_id` holds at the current cut (or at `at`), together with
@@ -250,7 +269,7 @@ pub(crate) async fn resolve_rank_cut(
 /// state — a rank looked up from an older state could put another player
 /// in `current` and this one beside it.
 pub(super) async fn resolve_user_rank(
-    state: &AppState,
+    state: &QueryState,
     server: &str,
     event_id: i64,
     character_id: Option<i64>,
@@ -277,11 +296,7 @@ pub(super) async fn resolve_user_rank(
     };
     let rank = match state.cache() {
         Some(cache) => {
-            // Cloud subjects are raw UIDs: hashed out of the Redis keyspace.
-            let subject = match audience {
-                ApiAudience::Cloud => hashed_subject(user_id),
-                ApiAudience::Web => user_id.to_owned(),
-            };
+            let subject = user_cache_key(audience, user_id);
             let scope = match character_id {
                 Some(character_id) => format!("wb:{character_id}"),
                 None => "total".to_owned(),
@@ -364,7 +379,7 @@ async fn fetch_snapshot_metrics(
 }
 
 async fn cached_snapshot<T, Fut>(
-    state: &AppState,
+    state: &QueryState,
     server: &str,
     event_id: i64,
     suffix: String,

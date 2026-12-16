@@ -1,6 +1,28 @@
+use crate::api::extract::ApiAudience;
 use crate::model::api::{LeaderboardMetaSchema, RecordedRankData, WebRankingItemSchema};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
 pub(super) const DEFAULT_INTERVAL_SECONDS: i64 = 3600;
+
+pub(super) fn user_cache_key(audience: ApiAudience, input: &str) -> String {
+    match audience {
+        // Preserve the original eight-byte Cloud digest and valid public IDs.
+        ApiAudience::Cloud => {
+            let digest = Sha256::digest(input);
+            let mut key = String::with_capacity(16);
+            for byte in &digest[..8] {
+                let _ = write!(key, "{byte:02x}");
+            }
+            key
+        }
+        ApiAudience::Web if input.len() == 64 && input.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            input.to_owned()
+        }
+        // Even a miss (e.g. a numeric UID with idType=unique) can enter Redis.
+        ApiAudience::Web => format!("hash={}", crate::privacy::sha256_hex(input)),
+    }
+}
 
 pub(super) fn rank_of_item(item: &WebRankingItemSchema) -> Option<i64> {
     match &item.rank_data {
@@ -62,6 +84,22 @@ pub(super) fn join_ranks(ranks: &[i64]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_subjects_preserve_public_ids_and_hide_raw_input() {
+        let uid = "123456789";
+        let public = crate::privacy::unique_user_id(
+            crate::model::enums::SekaiServerRegion::Jp,
+            1,
+            uid,
+            "salt",
+        );
+        assert_eq!(user_cache_key(ApiAudience::Cloud, uid), "15e2b0d3c33891eb");
+        assert_eq!(user_cache_key(ApiAudience::Web, &public), public);
+        let key = user_cache_key(ApiAudience::Web, uid);
+        assert!(!key.contains(uid));
+        assert_ne!(key, user_cache_key(ApiAudience::Web, "987654321"));
+    }
 
     #[test]
     fn interval_defaults_and_clamps() {

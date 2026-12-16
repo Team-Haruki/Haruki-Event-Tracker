@@ -1,15 +1,15 @@
-//! Bearer-token gate for `/api/v2/cloud/*`. Enforced only when
-//! `cloud_api.tokens` is non-empty, so single-node deployments that predate
-//! the cluster keep working unchanged (with a startup warning).
+//! Bearer-token gate for `/api/v2/cloud/*`.
 
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
+use crate::api::http_cache::{PRIVATE_CACHE_CONTROL, with_cache_control};
 use crate::api::json::Json;
-use crate::api::state::AppState;
-use crate::cluster::{bearer_token, token_matches};
+use crate::auth::{bearer_token, token_matches};
+use crate::config::CloudApiConfig;
+use std::sync::Arc;
 
 #[derive(serde::Serialize)]
 struct ErrorBody {
@@ -17,15 +17,30 @@ struct ErrorBody {
 }
 
 pub async fn require_cloud_token(
-    State(state): State<AppState>,
+    State(state): State<Arc<CloudApiConfig>>,
     req: Request,
     next: Next,
 ) -> Response {
-    let tokens = state.cloud_tokens();
+    let response = if authorized(&state, req.headers()) {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                error: "cloud api token required",
+            }),
+        )
+            .into_response()
+    };
+    with_cache_control(response, PRIVATE_CACHE_CONTROL)
+}
+
+fn authorized(state: &CloudApiConfig, headers: &HeaderMap) -> bool {
+    let tokens = &state.tokens;
     if tokens.is_empty() {
-        return next.run(req).await;
+        return state.allow_unauthenticated;
     }
-    let presented = bearer_token(req.headers());
+    let presented = bearer_token(headers);
     // Compare against every token so timing does not reveal which slot
     // (if any) matched.
     let mut ok = false;
@@ -34,14 +49,5 @@ pub async fn require_cloud_token(
             ok |= token_matches(presented, token);
         }
     }
-    if !ok {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorBody {
-                error: "cloud api token required",
-            }),
-        )
-            .into_response();
-    }
-    next.run(req).await
+    ok
 }

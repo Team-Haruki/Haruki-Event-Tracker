@@ -11,6 +11,8 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use serde::Serialize;
 
+use crate::api::cached_json::CachedJson;
+pub use crate::api::cached_json::CachedJsonEncoding as JsonEncoding;
 use crate::api::http_cache::{PrecomputedEtag, ServedEpoch};
 
 pub struct Json<T>(pub T);
@@ -22,10 +24,15 @@ pub struct EncodedJson {
     etag: Option<HeaderValue>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum JsonEncoding {
-    Identity,
-    Gzip,
+impl From<CachedJson> for EncodedJson {
+    fn from(value: CachedJson) -> Self {
+        Self {
+            bytes: value.bytes,
+            encoding: value.encoding,
+            epoch: value.epoch,
+            etag: value.etag,
+        }
+    }
 }
 
 impl EncodedJson {
@@ -210,6 +217,25 @@ mod tests {
         assert!(response.headers().get(CONTENT_ENCODING).is_none());
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(body, Bytes::from_static(br#"{"ok":true}"#));
+    }
+
+    #[test]
+    fn epoch_is_advertised_only_when_the_snapshot_matches() {
+        for (cut_epoch, expected) in [(Some(12), Some(12)), (Some(11), None), (None, None)] {
+            let response = EncodedJson::from(
+                CachedJson::identity(Bytes::new())
+                    .at_epoch(Some(12))
+                    .matching_epoch(cut_epoch),
+            )
+            .into_response();
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<ServedEpoch>()
+                    .map(|epoch| epoch.0),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

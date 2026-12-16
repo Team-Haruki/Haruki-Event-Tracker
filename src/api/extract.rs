@@ -5,20 +5,20 @@
 use std::sync::Arc;
 
 use crate::api::error::ApiError;
-use crate::api::state::AppState;
+use crate::api::state::QueryState;
 use crate::db::engine::DatabaseEngine;
 use crate::db::query::user::PublicUserIdMode;
 use crate::model::enums::SekaiServerRegion;
 
 const MAX_BATCH_RANKS: usize = 100;
 
-pub fn resolve_engine(state: &AppState, server: &str) -> Result<Arc<DatabaseEngine>, ApiError> {
+pub fn resolve_engine(state: &QueryState, server: &str) -> Result<Arc<DatabaseEngine>, ApiError> {
     let (_, engine) = resolve_region_engine(state, server)?;
     Ok(engine)
 }
 
 pub fn resolve_region_engine(
-    state: &AppState,
+    state: &QueryState,
     server: &str,
 ) -> Result<(SekaiServerRegion, Arc<DatabaseEngine>), ApiError> {
     let region = SekaiServerRegion::parse(server)
@@ -40,17 +40,24 @@ pub enum ApiAudience {
     Web,
 }
 
+pub(crate) fn require_web_anonymization(state: &QueryState) -> Result<(), ApiError> {
+    if !state.anonymizer().is_enabled() {
+        return Err(ApiError::BadRequest(
+            "web API requires privacy.uid_anonymization.enabled".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn prepare_audience_user_id_mode(
-    state: &AppState,
+    state: &QueryState,
     engine: &DatabaseEngine,
     server: SekaiServerRegion,
     event_id: i64,
     audience: ApiAudience,
 ) -> Result<PublicUserIdMode, ApiError> {
-    if audience == ApiAudience::Web && !state.anonymizer().is_enabled() {
-        return Err(ApiError::BadRequest(
-            "web API requires privacy.uid_anonymization.enabled".into(),
-        ));
+    if audience == ApiAudience::Web {
+        require_web_anonymization(state)?;
     }
     state
         .ensure_user_table_extensions(engine, server, event_id)
@@ -62,7 +69,7 @@ pub async fn prepare_audience_user_id_mode(
 }
 
 pub async fn prepare_private_user_id_mode(
-    state: &AppState,
+    state: &QueryState,
     engine: &DatabaseEngine,
     server: SekaiServerRegion,
     event_id: i64,

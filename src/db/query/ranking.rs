@@ -13,12 +13,12 @@ use crate::db::entity::{event, event_users, time_id};
 use crate::db::query::keys::col_in_keys;
 use crate::db::query::user::{PublicUserIdMode, user_key_lookup};
 use crate::db::table_name::{TableKind, intern};
-use crate::model::api::RecordedRankingSchema;
 use crate::model::enums::SekaiServerRegion;
+use crate::model::ranking::RecordedRankingSchema;
 
 /// Build the shared `SELECT t.timestamp, u.user_id, e.score, e.rank FROM event_<id> e
 /// INNER JOIN event_<id>_time_id t ... INNER JOIN event_<id>_users u ...` query.
-pub(crate) fn ranking_select(event_id: i64, mode: PublicUserIdMode) -> SelectStatement {
+pub(super) fn ranking_select(event_id: i64, mode: PublicUserIdMode) -> SelectStatement {
     let event_tbl = Alias::new(intern(TableKind::Event, event_id));
     let time_tbl = Alias::new(intern(TableKind::TimeId, event_id));
     let users_tbl = Alias::new(intern(TableKind::EventUsers, event_id));
@@ -54,7 +54,7 @@ pub(crate) fn ranking_select(event_id: i64, mode: PublicUserIdMode) -> SelectSta
         .to_owned()
 }
 
-#[tracing::instrument(skip(engine), fields(event_id, user_id = %user_id))]
+#[tracing::instrument(skip(engine, user_id), fields(event_id))]
 pub async fn fetch_latest_ranking(
     engine: &DatabaseEngine,
     event_id: i64,
@@ -89,7 +89,7 @@ pub async fn fetch_latest_ranking(
 /// has `time_id == timestamp` it reads the ranking table alone, instead of
 /// hash-joining every time and users row — the key-lookup subquery hides the
 /// row count from the planner, which then assumed a large result.
-#[tracing::instrument(skip(engine), fields(event_id, user_id = %user_id))]
+#[tracing::instrument(skip(engine, user_id), fields(event_id))]
 pub async fn fetch_all_rankings(
     engine: &DatabaseEngine,
     region: SekaiServerRegion,
@@ -109,8 +109,8 @@ pub async fn fetch_all_rankings(
     Ok(rows
         .into_iter()
         .filter_map(|row| match row {
-            crate::model::api::RecordedRankData::Normal(row) => Some(row),
-            crate::model::api::RecordedRankData::WorldBloom(_) => None,
+            crate::model::ranking::RecordedRankData::Normal(row) => Some(row),
+            crate::model::ranking::RecordedRankData::WorldBloom(_) => None,
         })
         .collect())
 }

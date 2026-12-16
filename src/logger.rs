@@ -24,7 +24,6 @@ const COLOR_RED: &str = "\x1b[31m";
 const COLOR_CYAN: &str = "\x1b[36m";
 const COLOR_WHITE: &str = "\x1b[37m";
 const COLOR_DARK_ORANGE: &str = "\x1b[38;5;208m";
-const COLOR_CYAN1: &str = "\x1b[38;5;51m";
 const COLOR_DARK_SLATE_GRAY1: &str = "\x1b[38;5;123m";
 const COLOR_BRIGHT_BLUE: &str = "\x1b[94m";
 const COLOR_BRIGHT_MAGENTA: &str = "\x1b[95m";
@@ -74,9 +73,6 @@ where
         let mut visitor = EventVisitor::default();
         event.record(&mut visitor);
 
-        let identity_tags = visitor.identity_tags(self.ansi);
-        let after_component = if identity_tags.is_empty() { " " } else { "" };
-        let after_identity = if identity_tags.is_empty() { "" } else { " " };
         let fields = if visitor.fields.is_empty() {
             String::new()
         } else {
@@ -89,7 +85,7 @@ where
             let component_color = component_color(component);
             write!(
                 writer,
-                "{}[{}]{}[{}{}{}][{}{}{}]{}{}{}{}{}{}",
+                "{}[{}]{}[{}{}{}][{}{}{}] {}{}{}",
                 COLOR_DARK_SLATE_GRAY1,
                 now,
                 COLOR_RESET,
@@ -99,25 +95,12 @@ where
                 component_color,
                 component,
                 COLOR_RESET,
-                after_component,
-                identity_tags,
-                after_identity,
                 COLOR_WHITE,
                 plain_message,
                 COLOR_RESET
             )?;
         } else {
-            write!(
-                writer,
-                "[{ts}][{lvl}][{component}]{after_component}{identity_tags}{after_identity}{message}",
-                ts = now,
-                lvl = level,
-                component = component,
-                after_component = after_component,
-                identity_tags = identity_tags,
-                after_identity = after_identity,
-                message = plain_message
-            )?;
+            write!(writer, "[{now}][{level}][{component}] {plain_message}")?;
         }
 
         writeln!(writer)
@@ -127,7 +110,6 @@ where
 #[derive(Default)]
 struct EventVisitor {
     message: Option<String>,
-    user_id: Option<String>,
     fields: Vec<String>,
 }
 
@@ -135,22 +117,10 @@ impl EventVisitor {
     fn record_value(&mut self, field: &Field, value: String) {
         match field.name() {
             "message" => self.message = Some(value),
-            "user_id" | "uid" if !value.trim().is_empty() => self.user_id = Some(value),
+            "user_id" | "userId" | "uid" | "twitter_id" | "twitterId" => {}
             "log_message" => self.fields.push(format!("message={value}")),
             _ => self.fields.push(format!("{}={}", field.name(), value)),
         }
-    }
-
-    fn identity_tags(&self, ansi: bool) -> String {
-        let mut tags = String::new();
-        if let Some(user_id) = &self.user_id {
-            if ansi {
-                tags.push_str(&format!("[{}User-{}{}]", COLOR_CYAN1, user_id, COLOR_RESET));
-            } else {
-                tags.push_str(&format!("[User-{user_id}]"));
-            }
-        }
-        tags
     }
 }
 
@@ -429,7 +399,8 @@ mod tests {
         let guards = init("trace", Some(&main_path), Some(&access_path)).unwrap();
 
         tracing::warn!(
-            user_id = "100",
+            user_id = "synthetic-player-id",
+            twitterId = "synthetic-social-id",
             enabled = true,
             signed = -2_i64,
             unsigned = 3_u64,
@@ -437,7 +408,7 @@ mod tests {
             log_message = "detail",
             "hello"
         );
-        tracing::event!(target: ACCESS_TARGET, Level::WARN, uid = 200_i64, "request");
+        tracing::event!(target: ACCESS_TARGET, Level::WARN, uid = 876543210_i64, "request");
         // Read before closing the sinks: the subscriber is global, and once
         // the workers stop, events from concurrently running tests count as
         // dropped.
@@ -446,10 +417,13 @@ mod tests {
 
         let main = std::fs::read_to_string(&main_path).unwrap();
         let access = std::fs::read_to_string(&access_path).unwrap();
-        assert!(main.contains("[User-100] hello"));
+        assert!(main.contains("hello"));
+        assert!(!main.contains("synthetic-player-id"));
+        assert!(!main.contains("synthetic-social-id"));
         assert!(main.contains("enabled=true"));
         assert!(!main.contains("request"));
-        assert!(access.contains("[User-200] request"));
+        assert!(access.contains("request"));
+        assert!(!access.contains("876543210"));
         assert_eq!(dropped, (0, 0));
 
         let blocker = root.join("blocker");

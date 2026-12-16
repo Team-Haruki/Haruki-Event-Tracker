@@ -14,8 +14,8 @@
 //! time table has `time_id == timestamp` (what the writer has stored for
 //! every sample since `time_id_for_timestamp`, and what `db::repair`
 //! restores). A table that passes stays consistent — the writer never
-//! stores anything else — so the answer is cached per `(region, event)`
-//! for the process's lifetime; a legacy table (sequence ids) keeps the time
+//! stores anything else — so the engine caches that answer per event
+//! for its lifetime; a legacy table (sequence ids) keeps the time
 //! join and is re-checked now and then, since a repair may have renumbered
 //! it. Either way rows are ordered by the ranking table's own `time_id`,
 //! which the `time_id` order == `timestamp` order invariant makes the
@@ -27,120 +27,44 @@
 //! join dropped too) yields no row rather than another column's value.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use sea_orm::sea_query::{Alias, Expr, Order, Query, SelectStatement, SimpleExpr};
 use sea_orm::{DbErr, ExprTrait, FromQueryResult};
 
 use crate::db::engine::DatabaseEngine;
 use crate::db::entity::{event_users, time_id};
+use crate::db::query::alignment::time_ids_are_timestamps;
 use crate::db::query::edge::{TimeWindow, and_where_time_id_within};
 use crate::db::query::keys::col_in_keys;
 use crate::db::query::user::{PublicUserIdMode, user_key_lookup};
-use crate::db::query::web::WebTraceFilter;
 use crate::db::table_name::{TableKind, intern};
-use crate::model::api::{RecordedRankData, RecordedRankingSchema, RecordedWorldBloomRankingSchema};
 use crate::model::enums::SekaiServerRegion;
+use crate::model::ranking::{
+    RecordedRankData, RecordedRankingSchema, RecordedWorldBloomRankingSchema,
+};
 
-/// How long a legacy verdict stands before the time table is looked at
-/// again (a `repair-time-ids` run may have renumbered it).
-const LEGACY_RECHECK: Duration = Duration::from_secs(600);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TimeIdShape {
-    /// `time_id == timestamp` on every row: permanent.
-    Timestamps,
-    Legacy {
-        checked_at: Instant,
-    },
+#[derive(Debug, Clone)]
+pub struct WebTraceFilter {
+    pub start_time: Option<i64>,
+    pub end_time: Option<i64>,
+    pub cursor: Option<i64>,
+    pub limit: Option<u64>,
 }
 
-static TIME_ID_SHAPES: Mutex<Option<HashMap<(SekaiServerRegion, i64), TimeIdShape>>> =
-    Mutex::new(None);
-
-fn cached_shape(region: SekaiServerRegion, event_id: i64, now: Instant) -> Option<TimeIdShape> {
-    let guard = TIME_ID_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
-    let shape = *guard.as_ref()?.get(&(region, event_id))?;
-    match shape {
-        TimeIdShape::Timestamps => Some(shape),
-        TimeIdShape::Legacy { checked_at } => {
-            (now.duration_since(checked_at) < LEGACY_RECHECK).then_some(shape)
+impl WebTraceFilter {
+    /// The whole history: no time bounds, cursor or limit.
+    pub fn unbounded() -> Self {
+        Self {
+            start_time: None,
+            end_time: None,
+            cursor: None,
+            limit: None,
         }
     }
 }
 
-fn remember_shape(region: SekaiServerRegion, event_id: i64, shape: TimeIdShape) {
-    let mut guard = TIME_ID_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get_or_insert_with(HashMap::new)
-        .insert((region, event_id), shape);
-}
-
-/// Drops the cached verdict for an event (tests; a repair could call it).
-#[cfg(test)]
-pub(crate) fn forget_time_id_shape(region: SekaiServerRegion, event_id: i64) {
-    let mut guard = TIME_ID_SHAPES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = guard.as_mut() {
-        map.remove(&(region, event_id));
-    }
-}
-
-/// Whether every row of `event_<id>_time_id` has `time_id == timestamp`
-/// (see the module doc). A missing table is an error, like any query on
-/// it, and is not cached.
-pub(crate) async fn time_ids_are_timestamps(
-    engine: &DatabaseEngine,
-    region: SekaiServerRegion,
-    event_id: i64,
-) -> Result<bool, DbErr> {
-    let now = Instant::now();
-    if let Some(shape) = cached_shape(region, event_id, now) {
-        return Ok(shape == TimeIdShape::Timestamps);
-    }
-    let consistent = check_time_ids_are_timestamps(engine, event_id).await?;
-    remember_shape(
-        region,
-        event_id,
-        if consistent {
-            TimeIdShape::Timestamps
-        } else {
-            TimeIdShape::Legacy { checked_at: now }
-        },
-    );
-    Ok(consistent)
-}
-
-/// The uncached check: `SELECT time_id FROM event_<id>_time_id WHERE
-/// time_id <> timestamp LIMIT 1` — the first mismatch stops the scan, so a
-/// legacy table answers at once; a consistent one is read fully, once.
-pub(crate) async fn check_time_ids_are_timestamps(
-    engine: &DatabaseEngine,
-    event_id: i64,
-) -> Result<bool, DbErr> {
-    #[derive(FromQueryResult)]
-    struct Mismatch {
-        #[allow(dead_code)]
-        time_id: i64,
-    }
-    let time_tbl = Alias::new(intern(TableKind::TimeId, event_id));
-    let stmt = Query::select()
-        .column((time_tbl.clone(), time_id::Column::TimeId))
-        .from(time_tbl.clone())
-        .and_where(
-            Expr::col((time_tbl.clone(), time_id::Column::TimeId))
-                .ne(Expr::col((time_tbl, time_id::Column::Timestamp))),
-        )
-        .limit(1)
-        .to_owned();
-    let mismatch = Mismatch::find_by_statement(engine.backend().build(&stmt))
-        .one(engine.conn())
-        .await?;
-    Ok(mismatch.is_none())
-}
-
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum TraceSubject<'a> {
+pub(super) enum TraceSubject<'a> {
     Rank(i64),
     /// The public id in the query's [`PublicUserIdMode`].
     User(&'a str),
@@ -164,12 +88,12 @@ struct WorldBloomTraceRow {
 }
 
 /// The trace filters as one inclusive window (the cursor is exclusive).
-pub(crate) fn trace_time_window(filter: &WebTraceFilter) -> TimeWindow {
+fn trace_time_window(filter: &WebTraceFilter) -> TimeWindow {
     TimeWindow::new(filter.start_time, filter.end_time)
         .with_start(filter.cursor.and_then(|cursor| cursor.checked_add(1)))
 }
 
-pub(crate) fn apply_trace_filters(
+fn apply_trace_filters(
     stmt: &mut SelectStatement,
     timestamp_col: SimpleExpr,
     filter: &WebTraceFilter,
@@ -276,7 +200,7 @@ struct KeyIdRow {
 
 /// `user_id_key -> public id` for `keys`, from the users table's column
 /// for `mode`. Keys without a row, or whose column is NULL, are absent.
-pub(crate) async fn public_ids_by_key(
+async fn public_ids_by_key(
     engine: &DatabaseEngine,
     event_id: i64,
     keys: &[i64],
@@ -318,7 +242,7 @@ fn distinct_keys(keys: impl Iterator<Item = i64>) -> Vec<i64> {
 /// The subject's rows in `filter`, oldest first, as the API's rank data
 /// (World Bloom rows when `character_id` is set).
 #[tracing::instrument(skip(engine, filter, subject), fields(region = %region, event_id, character_id))]
-pub(crate) async fn fetch_trace(
+pub(super) async fn fetch_trace(
     engine: &DatabaseEngine,
     region: SekaiServerRegion,
     event_id: i64,
@@ -327,7 +251,7 @@ pub(crate) async fn fetch_trace(
     filter: &WebTraceFilter,
     mode: PublicUserIdMode,
 ) -> Result<Vec<RecordedRankData>, DbErr> {
-    let direct = time_ids_are_timestamps(engine, region, event_id).await?;
+    let direct = time_ids_are_timestamps(engine, engine.conn(), event_id).await?;
     let stmt = trace_select(event_id, character_id, subject, filter, mode, direct);
     let built = engine.backend().build(&stmt);
     match character_id {
@@ -386,22 +310,22 @@ pub(crate) async fn fetch_trace(
 /// The pre-reshape trace (time and users joins, `ORDER BY t.timestamp`),
 /// kept as the reference for the equivalence tests.
 #[cfg(test)]
-pub(crate) mod legacy {
+pub(super) mod legacy {
     use sea_orm::sea_query::{Alias, Expr, Order};
     use sea_orm::{DbErr, ExprTrait, FromQueryResult};
 
+    use super::WebTraceFilter;
     use super::{TraceSubject, apply_trace_filters, trace_time_window};
     use crate::db::engine::DatabaseEngine;
     use crate::db::entity::{event, time_id, world_bloom};
     use crate::db::query::edge::and_where_time_id_within;
     use crate::db::query::user::{PublicUserIdMode, user_key_lookup};
-    use crate::db::query::web::WebTraceFilter;
     use crate::db::table_name::{TableKind, intern};
-    use crate::model::api::{
+    use crate::model::ranking::{
         RecordedRankData, RecordedRankingSchema, RecordedWorldBloomRankingSchema,
     };
 
-    pub(crate) async fn fetch_trace(
+    pub(in crate::db::query) async fn fetch_trace(
         engine: &DatabaseEngine,
         event_id: i64,
         character_id: Option<i64>,
@@ -488,6 +412,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn time_id_alignment_is_isolated_between_engines() {
+        let (region, event_id) = (SekaiServerRegion::Jp, 9604);
+        let fresh = sqlite_engine().await;
+        let legacy = sqlite_engine().await;
+        for db in [&fresh, &legacy] {
+            create_event_tables(db, region, event_id, false)
+                .await
+                .unwrap();
+        }
+        seed_normal_event_with_history(&legacy, event_id).await;
+        let filter = WebTraceFilter {
+            start_time: None,
+            end_time: None,
+            cursor: None,
+            limit: None,
+        };
+        let read = |engine| {
+            fetch_trace(
+                engine,
+                region,
+                event_id,
+                None,
+                TraceSubject::Rank(1),
+                &filter,
+                PublicUserIdMode::Unique,
+            )
+        };
+        assert!(read(&fresh).await.unwrap().is_empty());
+        let rows = read(&legacy).await.unwrap();
+        let timestamps: Vec<_> = rows
+            .iter()
+            .map(|row| match row {
+                RecordedRankData::Normal(row) => row.timestamp,
+                RecordedRankData::WorldBloom(_) => panic!("expected normal trace"),
+            })
+            .collect();
+        assert_eq!(timestamps, [1_710_000_000, 1_710_000_060]);
+    }
+
+    #[tokio::test]
     async fn legacy_verdict_is_rechecked_after_a_repair() {
         let engine = sqlite_engine().await;
         let (region, event_id) = (SekaiServerRegion::Jp, 9601);
@@ -495,9 +459,8 @@ mod tests {
             .await
             .unwrap();
         seed_normal_event_with_inverted_time_ids(&engine, event_id).await;
-        forget_time_id_shape(region, event_id);
         assert!(
-            !time_ids_are_timestamps(&engine, region, event_id)
+            !time_ids_are_timestamps(&engine, engine.conn(), event_id)
                 .await
                 .unwrap()
         );
@@ -512,27 +475,19 @@ mod tests {
         )
         .await;
         assert!(
-            !time_ids_are_timestamps(&engine, region, event_id)
+            !time_ids_are_timestamps(&engine, engine.conn(), event_id)
                 .await
                 .unwrap()
         );
-        remember_shape(
-            region,
-            event_id,
-            TimeIdShape::Legacy {
-                checked_at: Instant::now() - LEGACY_RECHECK,
-            },
-        );
+        tokio::time::pause();
+        tokio::time::advance(crate::db::engine::LEGACY_RECHECK).await;
+        tokio::time::resume();
         assert!(
-            time_ids_are_timestamps(&engine, region, event_id)
+            time_ids_are_timestamps(&engine, engine.conn(), event_id)
                 .await
                 .unwrap()
         );
-        assert_eq!(
-            cached_shape(region, event_id, Instant::now()),
-            Some(TimeIdShape::Timestamps)
-        );
-        forget_time_id_shape(region, event_id);
+        assert_eq!(engine.time_id_alignment(event_id), Some(true));
     }
 
     #[tokio::test]
@@ -544,16 +499,18 @@ mod tests {
             .unwrap();
         // Sequence ids 1, 2 for +0 s and +60 s.
         seed_normal_event_with_history(&engine, event_id).await;
-        forget_time_id_shape(region, event_id);
         assert!(
-            !time_ids_are_timestamps(&engine, region, event_id)
+            !time_ids_are_timestamps(&engine, engine.conn(), event_id)
                 .await
                 .unwrap()
         );
         assert!(
-            !check_time_ids_are_timestamps(&engine, event_id)
-                .await
-                .unwrap()
+            !crate::db::query::alignment::probe_time_id_alignment(
+                engine.conn(),
+                intern(TableKind::TimeId, event_id)
+            )
+            .await
+            .unwrap()
         );
         let filter = WebTraceFilter {
             start_time: None,
@@ -586,7 +543,6 @@ mod tests {
                 (1_710_000_060, "u-public-1", 1300)
             ]
         );
-        forget_time_id_shape(region, event_id);
 
         // A fresh (empty) table is consistent and stays so: the direct form
         // serves it, and rows the writer adds carry their timestamp.
@@ -594,9 +550,8 @@ mod tests {
         create_event_tables(&engine, region, event_id, false)
             .await
             .unwrap();
-        forget_time_id_shape(region, event_id);
         assert!(
-            time_ids_are_timestamps(&engine, region, event_id)
+            time_ids_are_timestamps(&engine, engine.conn(), event_id)
                 .await
                 .unwrap()
         );
@@ -657,6 +612,5 @@ mod tests {
             ids(trace(PublicUserIdMode::Unique).await.unwrap()),
             vec![(1_710_000_000, "u-1".into())]
         );
-        forget_time_id_shape(region, event_id);
     }
 }

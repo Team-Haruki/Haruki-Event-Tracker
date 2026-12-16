@@ -4,7 +4,7 @@
 
 ## Requirements
 + `MySQL`, `SQLite`, `PostgreSQL` (Depending on your database choice)
-+ `Redis` (Only required when tracker daemons are enabled)
++ `Redis` (required for tracker daemons and for the optional API cache)
 + Rust 1.88+ (only for building from source — releases ship pre-built binaries)
 
 ## How to Use
@@ -25,7 +25,9 @@ or `s3://bucket/path/master?region=ap-northeast-1`.
 
 For API-only deployments, keep each enabled server configured with its database
 and set `servers.<region>.tracker.enabled: false`. In that mode the process
-skips Redis, the upstream Sekai API client, and the cron scheduler.
+skips the tracker Redis connection, the upstream Sekai API client, and the cron scheduler.
+Standalone and reader instances still connect to Redis when `api_cache.enabled` is
+true. Writers ignore `api_cache` and publish updates to readers through the cluster stream.
 
 Health endpoints:
 

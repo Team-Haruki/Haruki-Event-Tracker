@@ -22,6 +22,7 @@ pub(crate) struct PendingBuffer {
     /// Newest offered values per uid, for users whose stored row (as the
     /// memo knows it) differs. Absent means "the memo is current".
     profiles: HashMap<i64, UserDimRow>,
+    profile_bytes: usize,
     /// Newest sample time offered per uid since its rows were last
     /// flushed — kept even when no profile is retained, so an older
     /// listing offered later (a World Bloom row chained after the main
@@ -54,6 +55,14 @@ impl FlushChunk {
 impl PendingBuffer {
     pub fn rows(&self) -> usize {
         self.main.len() + self.world_bloom.len()
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        self.main.capacity() * size_of::<SampleRow>()
+            + self.world_bloom.capacity() * size_of::<WorldBloomSampleRow>()
+            + self.profiles.capacity() * size_of::<(i64, UserDimRow)>()
+            + self.offered_ts.capacity() * size_of::<(i64, i64)>()
+            + self.profile_bytes
     }
 
     pub fn is_empty(&self) -> bool {
@@ -96,9 +105,18 @@ impl PendingBuffer {
         }
         self.offered_ts.insert(uid, timestamp);
         if memo.current_key(uid, &info).is_some() {
-            self.profiles.remove(&uid);
+            self.remove_profile(uid);
         } else {
-            self.profiles.insert(uid, info);
+            self.profile_bytes += profile_bytes(&info);
+            if let Some(previous) = self.profiles.insert(uid, info) {
+                self.profile_bytes -= profile_bytes(&previous);
+            }
+        }
+    }
+
+    fn remove_profile(&mut self, uid: i64) {
+        if let Some(info) = self.profiles.remove(&uid) {
+            self.profile_bytes -= profile_bytes(&info);
         }
     }
 
@@ -144,11 +162,28 @@ impl PendingBuffer {
                 .get(&uid)
                 .is_none_or(|info| memo.current_key(uid, info).is_some());
             if current {
-                self.profiles.remove(&uid);
+                self.remove_profile(uid);
                 self.offered_ts.remove(&uid);
             }
         }
     }
+}
+
+fn profile_bytes(profile: &UserDimRow) -> usize {
+    profile.name.capacity()
+        + [
+            &profile.unique_id,
+            &profile.card_special_training_status,
+            &profile.card_default_image,
+            &profile.profile_word,
+            &profile.profile_honors_json,
+            &profile.honor_missions_json,
+            &profile.player_frames_json,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::capacity)
+        .sum::<usize>()
 }
 
 /// The sample timestamp at which the oldest samples reach `limit` rows.

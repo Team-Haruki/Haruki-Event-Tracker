@@ -16,10 +16,11 @@ use serde::Deserialize;
 use crate::api::access_log::ProxyTrust;
 use crate::api::error::ApiError;
 use crate::api::extract::{prepare_private_user_id_mode, resolve_region_engine};
+pub use crate::api::identity::PrivateSubject;
+use crate::api::identity::{resolve_trusted_subject, unauthorized};
 use crate::api::json::Json;
 use crate::api::private_lookup::PrivateLookupError;
-use crate::api::state::AppState;
-use crate::api::ws_ticket::{resolve_trusted_subject, unauthorized};
+use crate::api::state::PrivateState;
 use crate::db::query::ranking::{
     fetch_all_rankings, fetch_latest_ranking, fetch_latest_ranking_by_rank,
 };
@@ -38,9 +39,6 @@ use crate::model::trace_columns::{TraceFormat, TracePayload};
 
 /// Same bound as the public web detail's trace page.
 const MAX_TRACE_LIMIT: u64 = 10_000;
-
-#[derive(Debug, Clone)]
-pub struct PrivateSubject(pub String);
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,13 +107,13 @@ pub async fn require_subject(
 }
 
 async fn require_bound_user(
-    state: &AppState,
+    state: &PrivateState,
     subject: &PrivateSubject,
     owner: Option<&str>,
     server: SekaiServerRegion,
     user_id: &str,
 ) -> Result<(), ApiError> {
-    let verifier = state.private_lookup().ok_or_else(|| {
+    let verifier = state.verifier.as_deref().ok_or_else(|| {
         ApiError::ServiceUnavailable("private lookup verifier is not configured".into())
     })?;
     verifier
@@ -137,14 +135,14 @@ fn map_private_lookup_error(err: PrivateLookupError) -> ApiError {
     }
 }
 
-#[tracing::instrument(skip(state), fields(server, event_id, user_id))]
+#[tracing::instrument(skip(state, user_id, query, subject), fields(server, event_id))]
 pub async fn latest_by_user(
-    State(state): State<AppState>,
+    State(state): State<PrivateState>,
     Path((server, event_id, user_id)): Path<(String, i64, String)>,
     Query(query): Query<PrivateLookupQuery>,
     subject: axum::Extension<PrivateSubject>,
 ) -> Result<Json<UserLatestRankingQueryResponseSchema>, ApiError> {
-    let (region, engine) = resolve_region_engine(&state, &server)?;
+    let (region, engine) = resolve_region_engine(&state.query, &server)?;
     require_bound_user(
         &state,
         &subject,
@@ -153,7 +151,7 @@ pub async fn latest_by_user(
         &user_id,
     )
     .await?;
-    let mode = prepare_private_user_id_mode(&state, &engine, region, event_id).await?;
+    let mode = prepare_private_user_id_mode(&state.query, &engine, region, event_id).await?;
     let ranking = fetch_latest_ranking(&engine, event_id, &user_id, mode).await?;
     let user_data = get_user_data(&engine, event_id, &user_id, mode)
         .await
@@ -169,14 +167,17 @@ pub async fn latest_by_user(
     }))
 }
 
-#[tracing::instrument(skip(state), fields(server, event_id, character_id, user_id))]
+#[tracing::instrument(
+    skip(state, user_id, query, subject),
+    fields(server, event_id, character_id)
+)]
 pub async fn latest_world_bloom_by_user(
-    State(state): State<AppState>,
+    State(state): State<PrivateState>,
     Path((server, event_id, character_id, user_id)): Path<(String, i64, i64, String)>,
     Query(query): Query<PrivateLookupQuery>,
     subject: axum::Extension<PrivateSubject>,
 ) -> Result<Json<UserLatestRankingQueryResponseSchema>, ApiError> {
-    let (region, engine) = resolve_region_engine(&state, &server)?;
+    let (region, engine) = resolve_region_engine(&state.query, &server)?;
     require_bound_user(
         &state,
         &subject,
@@ -185,7 +186,7 @@ pub async fn latest_world_bloom_by_user(
         &user_id,
     )
     .await?;
-    let mode = prepare_private_user_id_mode(&state, &engine, region, event_id).await?;
+    let mode = prepare_private_user_id_mode(&state.query, &engine, region, event_id).await?;
     let ranking =
         fetch_latest_world_bloom_ranking(&engine, event_id, &user_id, character_id, mode).await?;
     let user_data = get_user_data(&engine, event_id, &user_id, mode)
@@ -202,14 +203,14 @@ pub async fn latest_world_bloom_by_user(
     }))
 }
 
-#[tracing::instrument(skip(state), fields(server, event_id, user_id))]
+#[tracing::instrument(skip(state, user_id, query, subject), fields(server, event_id))]
 pub async fn trace_by_user(
-    State(state): State<AppState>,
+    State(state): State<PrivateState>,
     Path((server, event_id, user_id)): Path<(String, i64, String)>,
     Query(query): Query<PrivateLookupQuery>,
     subject: axum::Extension<PrivateSubject>,
 ) -> Result<Json<UserAllRankingDataQueryResponseSchema>, ApiError> {
-    let (region, engine) = resolve_region_engine(&state, &server)?;
+    let (region, engine) = resolve_region_engine(&state.query, &server)?;
     require_bound_user(
         &state,
         &subject,
@@ -218,8 +219,8 @@ pub async fn trace_by_user(
         &user_id,
     )
     .await?;
-    let mode = prepare_private_user_id_mode(&state, &engine, region, event_id).await?;
-    let _permit = state.query_limiter().acquire_trace(region).await?;
+    let mode = prepare_private_user_id_mode(&state.query, &engine, region, event_id).await?;
+    let _permit = state.query.query_limiter().acquire_trace(region).await?;
     let rankings = fetch_all_rankings(&engine, region, event_id, &user_id, mode).await?;
     let user_data = get_user_data(&engine, event_id, &user_id, mode)
         .await
@@ -235,14 +236,17 @@ pub async fn trace_by_user(
     }))
 }
 
-#[tracing::instrument(skip(state), fields(server, event_id, character_id, user_id))]
+#[tracing::instrument(
+    skip(state, user_id, query, subject),
+    fields(server, event_id, character_id)
+)]
 pub async fn trace_world_bloom_by_user(
-    State(state): State<AppState>,
+    State(state): State<PrivateState>,
     Path((server, event_id, character_id, user_id)): Path<(String, i64, i64, String)>,
     Query(query): Query<PrivateLookupQuery>,
     subject: axum::Extension<PrivateSubject>,
 ) -> Result<Json<UserAllRankingDataQueryResponseSchema>, ApiError> {
-    let (region, engine) = resolve_region_engine(&state, &server)?;
+    let (region, engine) = resolve_region_engine(&state.query, &server)?;
     require_bound_user(
         &state,
         &subject,
@@ -251,8 +255,8 @@ pub async fn trace_world_bloom_by_user(
         &user_id,
     )
     .await?;
-    let mode = prepare_private_user_id_mode(&state, &engine, region, event_id).await?;
-    let _permit = state.query_limiter().acquire_trace(region).await?;
+    let mode = prepare_private_user_id_mode(&state.query, &engine, region, event_id).await?;
+    let _permit = state.query.query_limiter().acquire_trace(region).await?;
     let rankings =
         fetch_all_world_bloom_rankings(&engine, region, event_id, &user_id, character_id, mode)
             .await?;
@@ -273,9 +277,9 @@ pub async fn trace_world_bloom_by_user(
     }))
 }
 
-#[tracing::instrument(skip(state), fields(server, event_id, user_id))]
+#[tracing::instrument(skip(state, user_id, query, subject), fields(server, event_id))]
 pub async fn web_total_user_detail(
-    State(state): State<AppState>,
+    State(state): State<PrivateState>,
     Path((server, event_id, user_id)): Path<(String, i64, String)>,
     Query(query): Query<PrivateWebDetailQuery>,
     subject: axum::Extension<PrivateSubject>,
@@ -283,9 +287,12 @@ pub async fn web_total_user_detail(
     web_user_detail_for_scope(state, server, event_id, None, user_id, query, subject).await
 }
 
-#[tracing::instrument(skip(state), fields(server, event_id, character_id, user_id))]
+#[tracing::instrument(
+    skip(state, user_id, query, subject),
+    fields(server, event_id, character_id)
+)]
 pub async fn web_world_bloom_user_detail(
-    State(state): State<AppState>,
+    State(state): State<PrivateState>,
     Path((server, event_id, character_id, user_id)): Path<(String, i64, i64, String)>,
     Query(query): Query<PrivateWebDetailQuery>,
     subject: axum::Extension<PrivateSubject>,
@@ -303,7 +310,7 @@ pub async fn web_world_bloom_user_detail(
 }
 
 async fn web_user_detail_for_scope(
-    state: AppState,
+    state: PrivateState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
@@ -311,7 +318,7 @@ async fn web_user_detail_for_scope(
     query: PrivateWebDetailQuery,
     subject: axum::Extension<PrivateSubject>,
 ) -> Result<Json<WebUserDetailResponseSchema>, ApiError> {
-    let (region, engine) = resolve_region_engine(&state, &server)?;
+    let (region, engine) = resolve_region_engine(&state.query, &server)?;
     require_bound_user(
         &state,
         &subject,
@@ -322,7 +329,7 @@ async fn web_user_detail_for_scope(
     .await?;
     let trace_format =
         TraceFormat::parse(query.trace_format.as_deref()).map_err(ApiError::BadRequest)?;
-    let mode = prepare_private_user_id_mode(&state, &engine, region, event_id).await?;
+    let mode = prepare_private_user_id_mode(&state.query, &engine, region, event_id).await?;
     let latest = match character_id {
         Some(character_id) => {
             fetch_latest_world_bloom_ranking(&engine, event_id, &user_id, character_id, mode)
@@ -377,7 +384,7 @@ async fn web_user_detail_for_scope(
         user_data: None,
     });
     let player_trace = if query.include_trace.unwrap_or(false) {
-        let _permit = state.query_limiter().acquire_trace(region).await?;
+        let _permit = state.query.query_limiter().acquire_trace(region).await?;
         match (query.trace_filter(), character_id) {
             (Some(filter), Some(character_id)) => {
                 search_world_bloom_user_trace(
@@ -494,8 +501,7 @@ mod tests {
     use crate::api::limiter::ApiQueryLimiter;
     use crate::api::private_lookup::PrivateLookupVerifier;
     use crate::api::private_lookup::tests::spawn_toolbox;
-    use crate::api::realtime::RealtimeHub;
-    use crate::api::ws_ticket::WsTicketStore;
+    use crate::api::state::QueryState;
     use crate::config::{ApiQueryConfig, ToolboxConfig};
     use crate::db::query::web::tests::{
         seed_normal_event_with_history, seed_player_pushed_out,
@@ -517,11 +523,11 @@ mod tests {
 
     const BINDINGS: &str = r#"{"updatedData":{"kratosIdentityId":"identity-1","gameAccountBindings":[{"server":"jp","userId":100}]}}"#;
 
-    async fn test_state(with_verifier: bool) -> AppState {
+    async fn test_state(with_verifier: bool) -> PrivateState {
         test_state_bound(with_verifier.then_some(BINDINGS)).await
     }
 
-    async fn test_state_bound(bindings: Option<&'static str>) -> AppState {
+    async fn test_state_bound(bindings: Option<&'static str>) -> PrivateState {
         let engine = sqlite_engine().await;
         create_event_tables(&engine, SekaiServerRegion::Jp, NORMAL_EVENT, false)
             .await
@@ -541,15 +547,15 @@ mod tests {
             }
             None => None,
         };
-        AppState::new(
-            HashMap::from([(SekaiServerRegion::Jp, Arc::new(engine))]),
-            None,
-            ApiQueryLimiter::new(ApiQueryConfig::default(), [SekaiServerRegion::Jp]),
-            UidAnonymizer::enabled("test-salt"),
-            verifier,
-            RealtimeHub::new(),
-            WsTicketStore::default(),
-        )
+        PrivateState {
+            query: QueryState::new(
+                HashMap::from([(SekaiServerRegion::Jp, Arc::new(engine))]),
+                None,
+                ApiQueryLimiter::new(ApiQueryConfig::default(), [SekaiServerRegion::Jp]),
+                UidAnonymizer::enabled("test-salt"),
+            ),
+            verifier: verifier.map(Arc::new),
+        }
     }
 
     fn lookup_query() -> PrivateLookupQuery {
@@ -721,7 +727,7 @@ mod tests {
     #[tokio::test]
     async fn private_web_details_of_players_who_left_the_ranks_are_not_ranked() {
         let state = test_state(true).await;
-        let (_, engine) = resolve_region_engine(&state, "jp").unwrap();
+        let (_, engine) = resolve_region_engine(&state.query, "jp").unwrap();
         seed_player_pushed_out(&engine, NORMAL_EVENT, None, 1).await;
         seed_player_pushed_out(&engine, WORLD_BLOOM_EVENT, Some(17), 1).await;
         let total = web_total_user_detail(
@@ -826,7 +832,7 @@ mod tests {
                 .0;
         assert!(none.player_trace.is_empty());
         assert!(none.current.is_some());
-        let (_, engine) = resolve_region_engine(&state, "jp").unwrap();
+        let (_, engine) = resolve_region_engine(&state.query, "jp").unwrap();
         seed_player_pushed_out(&engine, NORMAL_EVENT, None, 1).await;
         seed_player_pushed_out(&engine, WORLD_BLOOM_EVENT, Some(17), 1).await;
         let mut query = detail_query();

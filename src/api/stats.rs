@@ -114,16 +114,31 @@ pub fn set(gauge: &AtomicU64, value: u64) {
     gauge.store(value, Ordering::Relaxed);
 }
 
-pub fn spawn_aggregation_logger() {
-    if LOGGER_STARTED.swap(true, Ordering::Relaxed) {
-        return;
+struct LoggerGuard;
+impl Drop for LoggerGuard {
+    fn drop(&mut self) {
+        LOGGER_STARTED.store(false, Ordering::Release);
     }
-    tokio::spawn(async {
+}
+
+pub(crate) fn aggregation_logger() -> Option<impl Future<Output = ()> + Send + 'static> {
+    if LOGGER_STARTED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let guard = LoggerGuard;
+    Some(async move {
+        let _guard = guard;
         loop {
             time::sleep(Duration::from_secs(60)).await;
             log_snapshot();
         }
-    });
+    })
+}
+
+pub fn spawn_aggregation_logger() {
+    if let Some(task) = aggregation_logger() {
+        tokio::spawn(task);
+    }
 }
 
 fn take(counter: &AtomicU64) -> u64 {

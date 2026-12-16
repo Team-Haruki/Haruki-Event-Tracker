@@ -2,10 +2,12 @@
 //! catcher → access log → web HTTP caching (ETag / 304 / Cache-Control on
 //! `/api/v2/web/`) → compression (gzip, brotli, zstd).
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::Router;
+use axum::extract::{FromRef, Path, Request, State};
 use axum::middleware;
+use axum::response::Response;
 use axum::routing::{get, post};
 use tower_http::CompressionLevel;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -13,15 +15,16 @@ use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{And, DefaultPredicate, Predicate, SizeAbove};
 
 use crate::api::access_log::{self, ProxyTrust};
+use crate::api::error::ApiError;
 use crate::api::handler::{health, leaderboard, private, status, web};
-use crate::api::state::AppState;
+use crate::api::state::{AppState, QueryState, SocketState};
 use crate::api::{cloud_auth, cluster, http_cache, ws, ws_ticket};
+use crate::config::CloudApiConfig;
 
 /// A cluster `writer` exposes only health plus the update stream; every
-/// other role serves the public surface (cloud group behind the optional
+/// other role serves the public surface (cloud group behind a
 /// bearer token, web group, WebSocket realtime).
 pub fn build_router(state: AppState, trust: Arc<ProxyTrust>) -> Router {
-    let ws_state = (state.clone(), trust.clone());
     let mut base = Router::new()
         .route("/livez", get(health::livez))
         .route("/readyz", get(health::readyz));
@@ -33,18 +36,35 @@ pub fn build_router(state: AppState, trust: Arc<ProxyTrust>) -> Router {
     let router = if state.role().is_writer() {
         base.route("/internal/updates", get(cluster::updates))
     } else {
+        let web_routes = web_v2_routes(&state, trust.clone());
+        let ws_router =
+            web_routes
+                .clone()
+                .with_state(state.clone())
+                .layer(middleware::from_fn_with_state(
+                    trust.clone(),
+                    access_log::log,
+                ));
         base.route(
             "/ws-ticket",
-            get(ws_ticket::issue_ticket).with_state(ws_state.clone()),
+            get(ws_ticket::issue_ticket).with_state((state.ws_tickets().clone(), trust.clone())),
         )
-        .route("/ws", get(ws::connect).with_state(ws_state))
+        .route(
+            "/ws",
+            get(ws::connect).with_state((SocketState::from_ref(&state), ws_router)),
+        )
         .merge(
-            cloud_v2_routes().route_layer(middleware::from_fn_with_state(
-                state.clone(),
-                cloud_auth::require_cloud_token,
-            )),
+            cloud_v2_routes()
+                .route_layer(middleware::from_fn_with_state(
+                    state.query().clone(),
+                    require_known_event,
+                ))
+                .route_layer(middleware::from_fn_with_state(
+                    Arc::<CloudApiConfig>::from_ref(&state),
+                    cloud_auth::require_cloud_token,
+                )),
         )
-        .merge(web_v2_routes(trust.clone()))
+        .merge(web_routes)
     };
 
     router
@@ -55,6 +75,24 @@ pub fn build_router(state: AppState, trust: Arc<ProxyTrust>) -> Router {
         .layer(middleware::from_fn(http_cache::web_cache_headers))
         .layer(axum::middleware::from_fn_with_state(trust, access_log::log))
         .layer(CatchPanicLayer::new())
+}
+
+async fn require_known_event(
+    State(state): State<QueryState>,
+    Path(params): Path<HashMap<String, String>>,
+    req: Request,
+    next: middleware::Next,
+) -> Result<Response, ApiError> {
+    let server = params
+        .get("server")
+        .ok_or_else(|| ApiError::BadRequest("server is required".into()))?;
+    let event_id = params
+        .get("event_id")
+        .and_then(|id| id.parse::<i64>().ok())
+        .ok_or_else(|| ApiError::BadRequest("invalid event ID".into()))?;
+    let (region, engine) = crate::api::extract::resolve_region_engine(&state, server)?;
+    state.require_known_event(&engine, region, event_id).await?;
+    Ok(next.run(req).await)
 }
 
 /// Response compression for the public surface. Bodies already carrying a
@@ -123,7 +161,16 @@ pub fn cloud_v2_routes() -> Router<AppState> {
         )
 }
 
-pub fn web_v2_routes(trust: Arc<ProxyTrust>) -> Router<AppState> {
+async fn require_web_privacy(
+    State(state): State<QueryState>,
+    request: Request,
+    next: middleware::Next,
+) -> Result<Response, ApiError> {
+    crate::api::extract::require_web_anonymization(&state)?;
+    Ok(next.run(request).await)
+}
+
+pub fn web_v2_routes(state: &AppState, trust: Arc<ProxyTrust>) -> Router<AppState> {
     let private_routes = Router::new()
         .route(
             "/api/v2/web/events/{server}/{event_id}/leaderboards/total/private/details/user/{user_id}",
@@ -133,9 +180,12 @@ pub fn web_v2_routes(trust: Arc<ProxyTrust>) -> Router<AppState> {
             "/api/v2/web/events/{server}/{event_id}/leaderboards/world-bloom/{character_id}/private/details/user/{user_id}",
             get(private::web_world_bloom_user_detail),
         )
+        .route_layer(middleware::from_fn_with_state(state.query().clone(), require_known_event))
         .route_layer(middleware::from_fn_with_state(trust, private::require_subject));
 
-    Router::new()
+    // Both HTTP and the WS proxy use this router. Player routes must check
+    // the local policy even on hits from a differently configured instance.
+    let player_routes = Router::new()
         .route(
             "/api/v2/web/events/{server}/{event_id}/leaderboards/total/overview",
             get(leaderboard::web::total_overview),
@@ -155,10 +205,6 @@ pub fn web_v2_routes(trust: Arc<ProxyTrust>) -> Router<AppState> {
         .route(
             "/api/v2/web/events/{server}/{event_id}/leaderboards/total/growth",
             get(leaderboard::web::total_growth),
-        )
-        .route(
-            "/api/v2/web/events/{server}/{event_id}/leaderboards/total/status",
-            get(leaderboard::web::total_status),
         )
         .route(
             "/api/v2/web/events/{server}/{event_id}/leaderboards/total/details/rank/{rank}",
@@ -197,10 +243,6 @@ pub fn web_v2_routes(trust: Arc<ProxyTrust>) -> Router<AppState> {
             get(leaderboard::web::world_bloom_growth),
         )
         .route(
-            "/api/v2/web/events/{server}/{event_id}/leaderboards/world-bloom/{character_id}/status",
-            get(leaderboard::web::world_bloom_status),
-        )
-        .route(
             "/api/v2/web/events/{server}/{event_id}/leaderboards/world-bloom/{character_id}/details/rank/{rank}",
             get(leaderboard::web::world_bloom_rank_detail),
         )
@@ -216,6 +258,22 @@ pub fn web_v2_routes(trust: Arc<ProxyTrust>) -> Router<AppState> {
             "/api/v2/web/events/{server}/{event_id}/leaderboards/world-bloom/{character_id}/users/search",
             get(leaderboard::web::world_bloom_users),
         )
+        .route_layer(middleware::from_fn_with_state(state.query().clone(), require_web_privacy));
+
+    Router::new()
+        .route(
+            "/api/v2/web/events/{server}/{event_id}/leaderboards/total/status",
+            get(leaderboard::web::total_status),
+        )
+        .route(
+            "/api/v2/web/events/{server}/{event_id}/leaderboards/world-bloom/{character_id}/status",
+            get(leaderboard::web::world_bloom_status),
+        )
+        .merge(player_routes)
+        .route_layer(middleware::from_fn_with_state(
+            state.query().clone(),
+            require_known_event,
+        ))
         .merge(private_routes)
 }
 
@@ -261,8 +319,54 @@ mod tests {
             .status()
     }
 
+    #[tokio::test]
+    async fn disabled_anonymization_only_blocks_public_player_routes() {
+        let state = test_state(false).await.with_cluster(ClusterState {
+            cloud_tokens: vec!["test-token".into()],
+            ..Default::default()
+        });
+        let router = build_router(state, trust());
+        for scope in [
+            format!("{NORMAL_EVENT}/leaderboards/total"),
+            format!("{WORLD_BLOOM_EVENT}/leaderboards/world-bloom/17"),
+        ] {
+            let web = format!("/api/v2/web/events/jp/{scope}");
+            for endpoint in [
+                "overview",
+                "replay/overview",
+                "top100",
+                "borders",
+                "growth",
+                "details/rank/1",
+                "details/user/100",
+                "check-room?userId=100",
+                "users/search?name=Alpha",
+            ] {
+                let uri = format!("{web}/{endpoint}");
+                assert_eq!(
+                    status(&router, &uri).await,
+                    StatusCode::BAD_REQUEST,
+                    "{uri}"
+                );
+            }
+            assert_eq!(
+                status(&router, &format!("{web}/status")).await,
+                StatusCode::OK
+            );
+            assert_eq!(
+                status(&router, &format!("{web}/private/details/user/100")).await,
+                StatusCode::UNAUTHORIZED
+            );
+            let cloud = format!("/api/v2/cloud/events/jp/{scope}/sk/query?rank=1");
+            assert_eq!(
+                status_with_bearer(&router, &cloud, "test-token").await,
+                StatusCode::OK
+            );
+        }
+    }
+
     #[test]
-    fn cloud_group_requires_a_token_only_when_configured() {
+    fn cloud_group_requires_a_token_by_default() {
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(|| {
@@ -271,8 +375,14 @@ mod tests {
                     .build()
                     .unwrap()
                     .block_on(async {
+                        let closed = build_router(test_state(true).await, trust());
+                        let open = build_router(test_state(true).await.with_cluster(ClusterState {
+                            cloud_allow_unauthenticated: true,
+                            ..ClusterState::default()
+                        }), trust());
                         let state = test_state(true).await.with_cluster(ClusterState {
                             cloud_tokens: vec!["alpha".into(), "beta".into()],
+                            cloud_allow_unauthenticated: true,
                             ..ClusterState::default()
                         });
                         let router = build_router(state, trust());
@@ -282,6 +392,19 @@ mod tests {
                         let web = format!(
                             "/api/v2/web/events/jp/{NORMAL_EVENT}/leaderboards/total/overview?at=1710000060&interval=60"
                         );
+                        for (app, expected) in [
+                            (&closed, StatusCode::UNAUTHORIZED),
+                            (&open, StatusCode::OK),
+                            (&router, StatusCode::OK),
+                        ] {
+                            let response = app.clone().oneshot(
+                                Request::get(&cloud).header("authorization", "Bearer beta")
+                                    .body(Body::empty()).unwrap()
+                            ).await.unwrap();
+                            assert_eq!(response.status(), expected);
+                            assert_eq!(response.headers()[axum::http::header::CACHE_CONTROL], "private, no-store");
+                        }
+                        assert_eq!(status(&open, &cloud).await, StatusCode::OK);
                         assert_eq!(status(&router, &cloud).await, StatusCode::UNAUTHORIZED);
                         assert_eq!(
                             status_with_bearer(&router, &cloud, "nope").await,
@@ -290,6 +413,8 @@ mod tests {
                         assert_eq!(status_with_bearer(&router, &cloud, "beta").await, StatusCode::OK);
                         // The web group is unaffected by cloud tokens.
                         assert_eq!(status(&router, &web).await, StatusCode::OK);
+                        let missing = "/api/v2/web/events/jp/999999/leaderboards/total/status";
+                        assert_eq!(status(&router, missing).await, StatusCode::NOT_FOUND);
                     });
             })
             .unwrap()
@@ -315,9 +440,12 @@ mod tests {
                     .build()
                     .unwrap()
                     .block_on(async {
-                        let state = test_state(true).await;
+                        let state = test_state(true).await.with_cluster(ClusterState {
+                            cloud_tokens: vec!["test-token".into()],
+                            ..ClusterState::default()
+                        });
                         let (_, engine) =
-                            crate::api::extract::resolve_region_engine(&state, "jp").unwrap();
+                            crate::api::extract::resolve_region_engine(state.query(), "jp").unwrap();
                         crate::db::query::web::tests::seed_player_pushed_out(
                             &engine,
                             NORMAL_EVENT,
@@ -370,9 +498,10 @@ mod tests {
                         );
                         // Cloud keeps "not in the tracked ranks" as a 404.
                         assert_eq!(
-                            status(
+                            status_with_bearer(
                                 &router,
                                 &format!("/api/v2/cloud/events/jp/{NORMAL_EVENT}/leaderboards/total/sk/query?userId=300"),
+                                "test-token",
                             )
                             .await,
                             StatusCode::NOT_FOUND
@@ -536,7 +665,10 @@ mod tests {
                     .build()
                     .unwrap()
                     .block_on(async {
-                        let state = test_state(true).await;
+                        let state = test_state(true).await.with_cluster(ClusterState {
+                            cloud_tokens: vec!["test-token".into()],
+                            ..ClusterState::default()
+                        });
                         let user = state.anonymizer().public_user_id(
                             SekaiServerRegion::Jp,
                             NORMAL_EVENT,
@@ -568,7 +700,7 @@ mod tests {
                             format!("/api/v2/cloud/events/jp/{WORLD_BLOOM_EVENT}/leaderboards/world-bloom/17/sk/trace?subject=100"),
                         ];
                         for path in cloud_paths {
-                            assert_eq!(status(&router, &path).await, StatusCode::OK, "{path}");
+                            assert_eq!(status_with_bearer(&router, &path, "test-token").await, StatusCode::OK, "{path}");
                         }
 
                         let web_paths = [
@@ -603,7 +735,7 @@ mod tests {
                         let cloud_unique = format!(
                             "/api/v2/cloud/events/jp/{NORMAL_EVENT}/leaderboards/total/sk/trace?subject={user}"
                         );
-                        assert_eq!(status(&router, &cloud_unique).await, StatusCode::NOT_FOUND);
+                        assert_eq!(status_with_bearer(&router, &cloud_unique, "test-token").await, StatusCode::NOT_FOUND);
                         // A bare numeric id is a game UID lookup (revealed for
                         // that player); forcing `idType=unique` on it is a miss.
                         let web_raw = format!(

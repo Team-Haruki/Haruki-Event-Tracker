@@ -10,8 +10,7 @@
 //!
 //! The names are interned (via `Box::leak`) so they can be stored as
 //! `&'static str` inside the SeaORM `Entity { table_name }` value, which has to
-//! be `Copy` to satisfy `IdenStatic`. Intern set is bounded — at most a few
-//! hundred unique tables over the daemon's lifetime — so the leak is a non-issue.
+//! be `Copy` to satisfy `IdenStatic`. Only intern names for known events.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

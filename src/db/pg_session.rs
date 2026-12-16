@@ -174,7 +174,11 @@ where
     Fut: Future<Output = Result<T, DbErr>>,
 {
     let pool = engine.conn().get_postgres_connection_pool();
+    #[cfg(feature = "write-timing")]
+    super::write_timing::acquiring();
     let conn = pool.acquire().await.map_err(acquire_err)?;
+    #[cfg(feature = "write-timing")]
+    super::write_timing::acquired();
     let session = Arc::new(PgSession::new(conn));
     let (result, timed_out) = match engine.write_timeout() {
         Some(limit) => match tokio::time::timeout(limit, f(session.clone())).await {

@@ -14,7 +14,7 @@ use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, Query, SelectStatement, U
 
 /// `col IN (keys)`; on PostgreSQL `col = ANY(CAST($1 AS bigint[]))`.
 /// Never true for an empty key set.
-pub(crate) fn col_in_keys(backend: DatabaseBackend, col: Expr, keys: &[i64]) -> Expr {
+pub(super) fn col_in_keys(backend: DatabaseBackend, col: Expr, keys: &[i64]) -> Expr {
     match backend {
         DatabaseBackend::Postgres => col.eq(PgFunc::any(bigint_array(keys))),
         _ => col.is_in(keys.iter().copied()),
@@ -26,7 +26,7 @@ pub(crate) fn col_in_keys(backend: DatabaseBackend, col: Expr, keys: &[i64]) -> 
 /// `SELECT key_rows.key_rows AS <col> FROM unnest(CAST($1 AS bigint[])) AS
 /// key_rows` (a scalar set-returning function's one column is named after
 /// its table alias). Empty key sets yield no rows on every backend.
-pub(crate) fn keys_select(backend: DatabaseBackend, keys: &[i64], col: &str) -> SelectStatement {
+pub(super) fn keys_select(backend: DatabaseBackend, keys: &[i64], col: &str) -> SelectStatement {
     let col = Alias::new(col);
     match backend {
         DatabaseBackend::Postgres => {
@@ -68,7 +68,7 @@ fn union_all_keys(keys: &[i64], col: Alias) -> SelectStatement {
 /// join conditions). `LIMIT n` (`n` = the row count, a no-op) is the
 /// portable fence; PostgreSQL gets `OFFSET 0`, whose value is the same for
 /// every key count.
-pub(crate) fn fence(backend: DatabaseBackend, stmt: &mut SelectStatement, rows: usize) {
+pub(super) fn fence(backend: DatabaseBackend, stmt: &mut SelectStatement, rows: usize) {
     match backend {
         DatabaseBackend::Postgres => {
             stmt.offset(0);

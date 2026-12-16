@@ -84,9 +84,13 @@ fn logged_path(uri: &axum::http::Uri) -> String {
     if let Some((prefix, _)) = uri.path().split_once("/details/user/") {
         return format!("{prefix}/details/user/{{user_id}}");
     }
-    // The web check-room carries the raw game UID in `userId=`; log the
-    // path only.
-    if uri.path().ends_with("/check-room") {
+    // Drop the whole query on routes accepting identifiers, including
+    // percent-encoded parameter names and repeated keys.
+    if matches!(uri.path(), "/ws" | "/ws-ticket")
+        || uri.path().ends_with("/check-room")
+        || uri.path().ends_with("/users/search")
+        || uri.path().starts_with("/api/v2/cloud/")
+    {
         return uri.path().to_owned();
     }
     uri.path_and_query()
@@ -195,6 +199,35 @@ mod tests {
             super::logged_path(&check_room),
             "/api/v2/web/events/jp/1/leaderboards/total/check-room"
         );
+        assert_eq!(
+            super::logged_path(&"/ws?ticket=secret".parse().unwrap()),
+            "/ws"
+        );
+    }
+
+    #[test]
+    fn omits_cloud_subjects_and_search_terms_from_logs() {
+        for (path, query) in [
+            (
+                "/api/v2/cloud/events/jp/1/leaderboards/total/sk/query",
+                "userId=123456789&interval=60",
+            ),
+            (
+                "/api/v2/cloud/events/jp/1/leaderboards/world-bloom/17/sk/query",
+                "user%49d=123456789",
+            ),
+            (
+                "/api/v2/cloud/events/jp/1/leaderboards/total/sk/trace",
+                "subject=123456789",
+            ),
+            (
+                "/api/v2/web/events/jp/1/leaderboards/total/users/search",
+                "name=someone",
+            ),
+        ] {
+            let uri = format!("{path}?{query}").parse().unwrap();
+            assert_eq!(super::logged_path(&uri), path);
+        }
     }
 
     use super::*;

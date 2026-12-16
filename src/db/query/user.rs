@@ -119,7 +119,7 @@ pub async fn resolve_unique_id_by_raw(
         .and_then(|row| row.unique_id))
 }
 
-#[tracing::instrument(skip(engine), fields(event_id, user_id = %user_id))]
+#[tracing::instrument(skip(engine, user_id), fields(event_id))]
 pub async fn get_user_data(
     engine: &DatabaseEngine,
     event_id: i64,

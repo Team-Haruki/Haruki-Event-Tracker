@@ -9,9 +9,11 @@ use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::api::json::Json;
-use crate::api::state::AppState;
-use crate::cluster::{StreamMessage, bearer_token, token_matches};
+use crate::api::state::InternalState;
+use crate::auth::{bearer_token, token_matches};
+use crate::cluster::StreamMessage;
 use crate::model::enums::SekaiServerRegion;
+use std::sync::Arc;
 
 /// Body of the master registry's `POST <subscriber>/internal/master-updated`
 /// (`registry.subscribers` in Haruki-Sekai-API). Same shape a SekaiAPI peer
@@ -36,17 +38,17 @@ struct MasterUpdatedResponse {
 /// with `invalidated: false` — the registry fans out to every subscriber
 /// regardless of which regions it tracks.
 pub async fn master_updated(
-    State(state): State<AppState>,
+    State(state): State<Arc<InternalState>>,
     headers: HeaderMap,
     axum::Json(notice): axum::Json<MasterUpdatedNotice>,
 ) -> Response {
-    if !bearer_token(&headers).is_some_and(|token| token_matches(token, state.cluster_token())) {
+    if !bearer_token(&headers).is_some_and(|token| token_matches(token, &state.token)) {
         return (StatusCode::UNAUTHORIZED, "cluster token required").into_response();
     }
     let Some(server) = SekaiServerRegion::parse(&notice.server) else {
         return (StatusCode::BAD_REQUEST, "unknown server").into_response();
     };
-    let invalidated = match state.master_parser(server) {
+    let invalidated = match state.master_parsers.get(&server) {
         Some(parser) => {
             parser.invalidate();
             tracing::info!(%server, data_version = %notice.data_version, "master data cache invalidated by registry");
@@ -62,17 +64,17 @@ pub async fn master_updated(
 }
 
 pub async fn updates(
-    State(state): State<AppState>,
+    State(state): State<Arc<InternalState>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(bus) = state.update_bus().cloned() else {
+    let Some(bus) = state.update_bus.clone() else {
         return (StatusCode::NOT_FOUND, "no update stream on this node").into_response();
     };
-    if !bearer_token(&headers).is_some_and(|token| token_matches(token, state.cluster_token())) {
+    if !bearer_token(&headers).is_some_and(|token| token_matches(token, &state.token)) {
         return (StatusCode::UNAUTHORIZED, "cluster token required").into_response();
     }
-    let ping_interval = state.cluster_ping_interval();
+    let ping_interval = state.ping_interval();
     ws.on_upgrade(move |socket| stream(socket, bus, ping_interval))
         .into_response()
 }
@@ -146,15 +148,15 @@ mod tests {
     use super::*;
     use crate::api::access_log::ProxyTrust;
     use crate::api::limiter::ApiQueryLimiter;
-    use crate::api::realtime::{RealtimeHub, RealtimeMessage};
     use crate::api::router::build_router;
-    use crate::api::state::ClusterState;
+    use crate::api::state::{AppState, ClusterState};
     use crate::api::ws_ticket::WsTicketStore;
     use crate::cluster::subscriber::{SubscriberConfig, SubscriberDeps, run};
     use crate::cluster::{ClusterLink, UpdateBus};
     use crate::config::{ApiQueryConfig, ClusterRole};
     use crate::model::enums::SekaiServerRegion;
     use crate::privacy::UidAnonymizer;
+    use crate::realtime::{RealtimeHub, RealtimeMessage};
 
     async fn writer_server(bus: UpdateBus) -> String {
         let state = AppState::new(
@@ -246,7 +248,7 @@ mod tests {
 
     #[tokio::test]
     async fn master_updated_webhook_requires_the_token_and_invalidates_parsers() {
-        use crate::tracker::parser::EventDataParser;
+        use crate::masterdata::EventDataParser;
         let dir = std::env::temp_dir().join(format!("tracker-webhook-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("events.json"), "[]").unwrap();
