@@ -319,6 +319,9 @@ pub struct BackendConfig {
     pub enable_trust_proxy: bool,
     pub trusted_proxies: Vec<String>,
     pub proxy_header: String,
+    /// `X-Auth-Proxy-Secret` value an identity proxy must present. Empty
+    /// leaves identity trust to `trusted_proxies` alone.
+    pub identity_proxy_secret: String,
     pub access_log_sample_rate: f64,
     pub access_log_slow_threshold_ms: u64,
 }
@@ -338,6 +341,7 @@ impl Default for BackendConfig {
             enable_trust_proxy: false,
             trusted_proxies: Vec::new(),
             proxy_header: String::new(),
+            identity_proxy_secret: String::new(),
             access_log_sample_rate: 1.0,
             access_log_slow_threshold_ms: 1000,
         }

@@ -33,6 +33,33 @@ pub struct ProxyTrust {
     pub primary_header: String,
     pub sample_rate: f64,
     pub slow_threshold: Duration,
+    /// Set when the identity proxy must also present a shared secret.
+    pub identity_secret: Option<IdentitySecret>,
+}
+
+/// The `X-Auth-Proxy-Secret` value an identity proxy must send.
+#[derive(Clone)]
+pub struct IdentitySecret(Arc<str>);
+
+impl IdentitySecret {
+    pub const HEADER: &str = "x-auth-proxy-secret";
+
+    /// True when the request carries the secret exactly once.
+    pub fn vouches_for(&self, headers: &HeaderMap) -> bool {
+        let mut values = headers.get_all(Self::HEADER).iter();
+        let (Some(value), None) = (values.next(), values.next()) else {
+            return false;
+        };
+        value
+            .to_str()
+            .is_ok_and(|value| crate::auth::token_matches(value, &self.0))
+    }
+}
+
+impl std::fmt::Debug for IdentitySecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdentitySecret(..)")
+    }
 }
 
 impl ProxyTrust {
@@ -70,9 +97,17 @@ impl ProxyTrust {
                 primary_header: header,
                 sample_rate: sample_rate.clamp(0.0, 1.0),
                 slow_threshold: Duration::from_millis(slow_threshold_ms),
+                identity_secret: None,
             },
             bad,
         )
+    }
+
+    /// Requires identity proxies to present `secret`. Blank leaves the check off.
+    pub fn with_identity_secret(mut self, secret: &str) -> Self {
+        let secret = secret.trim();
+        self.identity_secret = (!secret.is_empty()).then(|| IdentitySecret(secret.into()));
+        self
     }
 
     pub fn peer_is_trusted(&self, peer: &IpAddr) -> bool {

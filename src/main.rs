@@ -92,13 +92,20 @@ async fn serve(cfg: &config::Config, state: api::state::AppState) -> ExitCode {
         cfg.backend.access_log_sample_rate,
         cfg.backend.access_log_slow_threshold_ms,
     );
+    let trust = trust.with_identity_secret(&cfg.backend.identity_proxy_secret);
     for raw in &bad_cidrs {
         tracing::warn!(cidr = %raw, "ignored unparseable trusted_proxies entry");
+    }
+    if trust.identity_secret.is_some() && !trust.enabled {
+        tracing::warn!(
+            "backend.identity_proxy_secret has no effect while enable_trust_proxy is off"
+        );
     }
     if cfg.backend.enable_trust_proxy {
         tracing::info!(
             entries = trust.trusted.len(),
             header = %trust.primary_header,
+            identity_secret_required = trust.identity_secret.is_some(),
             "trust proxy enabled"
         );
     }
