@@ -171,7 +171,8 @@ pub(crate) fn strong_etag(bytes: &[u8]) -> HeaderValue {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
     let mut tag = [b'"'; 34];
-    for (pair, &byte) in tag[1..33].chunks_exact_mut(2).zip(&digest[..16]) {
+    let (pairs, _) = tag[1..33].as_chunks_mut::<2>();
+    for (pair, &byte) in pairs.iter_mut().zip(&digest[..16]) {
         pair[0] = HEX[(byte >> 4) as usize];
         pair[1] = HEX[(byte & 15) as usize];
     }
