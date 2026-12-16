@@ -295,7 +295,7 @@ async fn main() -> Result<()> {
     );
     let (dialect, dsn) = if let Some(path) = path {
         ensure!(!path.contains(['?', '#', '%']), "use a plain file path");
-        std::fs::File::create_new(&path)?;
+        tokio::fs::File::create_new(&path).await?;
         ("sqlite", format!("sqlite://{path}"))
     } else {
         let url = std::env::var("HET_BENCH_PG_URL").context("disposable database required")?;
