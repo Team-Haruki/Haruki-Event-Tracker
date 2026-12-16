@@ -38,11 +38,12 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
     with:
       promote-on-tag: true
       cache-backend: registry
-
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
   publish:
     name: GitHub Release
     needs: [gate, binaries, docker]
