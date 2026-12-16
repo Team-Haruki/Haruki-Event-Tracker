@@ -250,6 +250,11 @@ SQLite 分两组运行。第一组在各轮中依次运行 PostgreSQL、SQLite �
 - [x] 拆分 SQLite 主文件、WAL、临时语句日志和提交前的脏页写入。减少榜单写入的语句日志开销，验证约束失败时整批回滚和重试。
 - [x] 单独压测 112 行写入，区分 PostgreSQL 普通同步和新段初始化同步。同表交替比较 SQL，轮换同步方式并记录最慢批次。详见[写入 I/O 复测](write-io.md)。
 
+## 合并 v4.3.0（2026-12-17）
+
+- [x] 合入主干的 Cloud 玩家资料（#109）和 4.3.0 版本号。`includeProfile` 及按资料区分的快照缓存键迁到 [api/leaderboard](../src/api/leaderboard/cloud.rs)，上游测试改用解析后的名次列表，应用服务仍返回未包装的结构。Cloud 令牌列表为空时仍默认拒绝访问。
+- 格式、默认和带 `write-timing` 的全目标 Clippy、Rust 1.88 全目标编译检查通过。独立 Redis 下 328 项库测试通过，9 项默认忽略。本次没有重跑 PostgreSQL 回归和各项基准，仍未在 MySQL、预发布或生产环境验证。
+
 ## 验证约定
 
 运行 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings` 和 `cargo test --locked --lib`。测试使用独立的 `HARUKI_COVERAGE_REDIS_URL`，否则部分 Redis 测试会提前返回。涉及 PostgreSQL 的测试仅在专用测试库上设置 `HET_TEST_PG_URL` 后运行 `cargo test --locked --lib -- --ignored`。记录实际验证范围，未执行的检查单独列出。

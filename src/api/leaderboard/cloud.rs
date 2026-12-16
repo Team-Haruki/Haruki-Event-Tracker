@@ -5,8 +5,9 @@ use crate::api::extract::ApiAudience;
 use crate::api::state::QueryState;
 use crate::model::api::{
     CloudCheckRoomResponseSchema, CloudLineResponseSchema, CloudRankInfoSchema,
-    CloudRankQueryResponseSchema, CloudSpeedResponseSchema, CloudTraceResponseSchema,
-    RankSnapshotsResponseSchema, RankingScoreGrowthSchema, RecordedRankData, WebRankingItemSchema,
+    CloudRankProfileSchema, CloudRankQueryResponseSchema, CloudSpeedResponseSchema,
+    CloudTraceResponseSchema, RankSnapshotsResponseSchema, RankingScoreGrowthSchema,
+    RecordedRankData, WebRankingItemSchema,
 };
 
 use super::round_metrics;
@@ -24,6 +25,8 @@ pub struct CloudQuery {
     unit_seconds: Option<i64>,
     include_adjacent: Option<bool>,
     skip_missing: Option<bool>,
+    /// `query` / `check-room` only: add each row's `profile` block.
+    include_profile: Option<bool>,
     subject_type: Option<String>,
     subject: Option<String>,
     limit: Option<u64>,
@@ -39,6 +42,7 @@ pub(crate) async fn cloud_query_for_scope(
     include_round_metrics: bool,
 ) -> Result<CloudRankQueryResponseSchema, ApiError> {
     let include_adjacent = query.include_adjacent.unwrap_or(true);
+    let include_profile = query.include_profile.unwrap_or(false);
     let snapshots = if !ranks.is_empty() {
         build_rank_snapshots_response(
             state.clone(),
@@ -53,6 +57,7 @@ pub(crate) async fn cloud_query_for_scope(
                 at: None,
                 cache_prefix: "cloud:v2",
                 audience: ApiAudience::Cloud,
+                include_profile,
                 cut: None,
             },
         )
@@ -83,6 +88,7 @@ pub(crate) async fn cloud_query_for_scope(
                 at: None,
                 cache_prefix: "cloud:v2",
                 audience: ApiAudience::Cloud,
+                include_profile,
                 cut: Some(cut),
             },
         )
@@ -93,7 +99,7 @@ pub(crate) async fn cloud_query_for_scope(
         return Err(ApiError::BadRequest("rank or userId is required".into()));
     };
     let skip_missing = query.skip_missing.unwrap_or(false);
-    let mut ranks = cloud_infos_from_snapshots(&snapshots, skip_missing)?;
+    let mut ranks = cloud_infos_from_snapshots(&snapshots, skip_missing, include_profile)?;
     if include_round_metrics {
         round_metrics::enrich_cloud_rank_infos_with_trace_metrics(
             &state,
@@ -110,10 +116,10 @@ pub(crate) async fn cloud_query_for_scope(
         ranks,
         previous: first
             .and_then(|item| item.previous.as_ref())
-            .and_then(cloud_info_from_item),
+            .and_then(|item| cloud_info_for_row(item, None, include_profile)),
         next: first
             .and_then(|item| item.next.as_ref())
-            .and_then(cloud_info_from_item),
+            .and_then(|item| cloud_info_for_row(item, None, include_profile)),
     })
 }
 
@@ -147,6 +153,8 @@ pub(crate) async fn cloud_line_for_scope(
     ranks: Vec<i64>,
 ) -> Result<CloudLineResponseSchema, ApiError> {
     query.include_adjacent = Some(false);
+    // A line is a border score, not a player: it never carries a profile.
+    query.include_profile = Some(false);
     let response =
         cloud_query_for_scope(state, server, event_id, character_id, query, ranks, false).await?;
     Ok(CloudLineResponseSchema {
@@ -185,20 +193,22 @@ pub(crate) async fn cloud_speed_for_scope(
             at: None,
             cache_prefix: "cloud:v2",
             audience: ApiAudience::Cloud,
+            include_profile: false,
             cut: None,
         },
     )
     .await?;
-    let speeds = cloud_infos_from_snapshots(&snapshots, query.skip_missing.unwrap_or(false))?
-        .into_iter()
-        .map(|mut info| {
-            if let Some(speed) = info.speed {
-                info.speed = Some(speed * unit_seconds / interval.max(1));
-            }
-            info.speed_window = Some(interval);
-            info
-        })
-        .collect();
+    let speeds =
+        cloud_infos_from_snapshots(&snapshots, query.skip_missing.unwrap_or(false), false)?
+            .into_iter()
+            .map(|mut info| {
+                if let Some(speed) = info.speed {
+                    info.speed = Some(speed * unit_seconds / interval.max(1));
+                }
+                info.speed_window = Some(interval);
+                info
+            })
+            .collect();
     Ok(CloudSpeedResponseSchema {
         meta: snapshots.meta,
         speeds,
@@ -263,11 +273,12 @@ pub(crate) async fn cloud_trace_for_scope(
 fn cloud_infos_from_snapshots(
     snapshots: &RankSnapshotsResponseSchema,
     skip_missing: bool,
+    include_profile: bool,
 ) -> Result<Vec<CloudRankInfoSchema>, ApiError> {
     let mut out = Vec::with_capacity(snapshots.items.len());
     for item in &snapshots.items {
         if let Some(current) = item.current.as_ref()
-            && let Some(info) = cloud_info_from_item_with_metrics(current, item.metrics.as_ref())
+            && let Some(info) = cloud_info_for_row(current, item.metrics.as_ref(), include_profile)
         {
             out.push(info);
             continue;
@@ -282,8 +293,21 @@ fn cloud_infos_from_snapshots(
     Ok(out)
 }
 
-fn cloud_info_from_item(item: &WebRankingItemSchema) -> Option<CloudRankInfoSchema> {
-    cloud_info_from_item_with_metrics(item, None)
+/// A row of a query or check-room answer, with its `profile` block when the
+/// request asked for one; requested and adjacent rows are treated alike.
+fn cloud_info_for_row(
+    item: &WebRankingItemSchema,
+    metrics: Option<&RankingScoreGrowthSchema>,
+    include_profile: bool,
+) -> Option<CloudRankInfoSchema> {
+    let mut info = cloud_info_from_item_with_metrics(item, metrics)?;
+    if include_profile {
+        info.profile = item
+            .user_data
+            .as_ref()
+            .and_then(CloudRankProfileSchema::from_user);
+    }
+    Some(info)
 }
 
 fn cloud_info_from_item_with_metrics(
@@ -341,6 +365,7 @@ fn cloud_info_from_rank_data(
         record_start_at: None,
         speed_window: metrics.and_then(|metrics| metrics.time_diff),
         character_id,
+        profile: None,
     })
 }
 
@@ -390,6 +415,7 @@ mod tests {
             unit_seconds: Some(120),
             include_adjacent: Some(true),
             skip_missing: Some(false),
+            include_profile: None,
             subject_type: None,
             subject: None,
             limit: Some(10),
@@ -466,6 +492,115 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(world.ranks[0].character_id, Some(17));
+    }
+
+    #[tokio::test]
+    async fn cloud_profile_is_sent_only_when_asked_for() {
+        let state = test_state().await;
+        let mut with_profile = query();
+        with_profile.include_profile = Some(true);
+
+        let rich = cloud_check_room_for_scope(
+            state.clone(),
+            "jp".into(),
+            NORMAL_EVENT,
+            None,
+            with_profile,
+            vec![1, 2],
+        )
+        .await
+        .unwrap();
+        let profile = rich
+            .rank
+            .profile
+            .as_ref()
+            .expect("rank 1 carries a profile");
+        assert_eq!(profile.card_id, Some(1404));
+        assert_eq!(profile.card_master_rank, Some(5));
+        assert_eq!(
+            profile.card_special_training_status.as_deref(),
+            Some("done")
+        );
+        assert_eq!(
+            rich.ranks[1].profile.as_ref().and_then(|p| p.card_id),
+            Some(1300)
+        );
+        // An adjacent row is a player too and carries the same block.
+        assert_eq!(
+            rich.next
+                .as_ref()
+                .and_then(|next| next.profile.as_ref())
+                .and_then(|p| p.card_id),
+            Some(1300)
+        );
+        // The word and the honour missions stay web-only.
+        let body = sonic_rs::to_string(&rich.rank).expect("serialize rank");
+        assert!(body.contains("\"cardId\":1404"));
+        assert!(!body.contains("profileWord"));
+        assert!(!body.contains("hello world"));
+
+        // Asking without the flag afterwards still gets the name-only row:
+        // the two snapshots do not share a cache entry.
+        let plain = cloud_query_for_scope(
+            state.clone(),
+            "jp".into(),
+            NORMAL_EVENT,
+            None,
+            query(),
+            vec![1],
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(plain.ranks[0].profile.is_none());
+        assert!(
+            !sonic_rs::to_string(&plain.ranks[0])
+                .unwrap()
+                .contains("profile")
+        );
+
+        // A line is a border score: the flag does nothing there.
+        let mut line_query = query();
+        line_query.include_profile = Some(true);
+        let line = cloud_line_for_scope(
+            state,
+            "jp".into(),
+            NORMAL_EVENT,
+            None,
+            line_query,
+            vec![1, 3],
+        )
+        .await
+        .unwrap();
+        assert!(line.ranks.iter().all(|rank| rank.profile.is_none()));
+    }
+
+    #[test]
+    fn cloud_profile_is_absent_for_a_row_with_nothing_to_draw() {
+        use crate::model::api::RecordedUserNameSchema;
+        let bare = RecordedUserNameSchema {
+            user_id: "1".into(),
+            name: "Name".into(),
+            cheerful_team_id: None,
+            card_id: None,
+            card_level: None,
+            card_master_rank: None,
+            card_special_training_status: None,
+            card_default_image: None,
+            profile_word: Some("word only".into()),
+            profile_honors: Vec::new(),
+            user_honor_missions: Vec::new(),
+            user_player_frames: Vec::new(),
+        };
+        assert!(CloudRankProfileSchema::from_user(&bare).is_none());
+        let team = RecordedUserNameSchema {
+            cheerful_team_id: Some(7),
+            ..bare
+        };
+        assert_eq!(
+            CloudRankProfileSchema::from_user(&team).and_then(|p| p.cheerful_team_id),
+            Some(7)
+        );
     }
 
     #[tokio::test]
@@ -627,6 +762,7 @@ mod tests {
             record_start_at: Some(1_704_060_000_000),
             speed_window: Some(3_600),
             character_id: Some(25),
+            profile: None,
         };
 
         let value = sonic_rs::to_value(&info).expect("serialize rank info");
@@ -655,6 +791,7 @@ mod tests {
             record_start_at: None,
             speed_window: None,
             character_id: None,
+            profile: None,
         };
         let response = CloudCheckRoomResponseSchema {
             meta: meta("cn", 170, None, 1),

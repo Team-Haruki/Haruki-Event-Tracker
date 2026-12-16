@@ -440,6 +440,7 @@ pub(crate) async fn web_rank_detail_for_scope(
             at,
             cache_prefix: "web:v2",
             audience: ApiAudience::Web,
+            include_profile: false,
             cut: None,
         },
     )
@@ -636,6 +637,7 @@ async fn web_user_detail_by_unique_id(
             at,
             cache_prefix: "web:v2",
             audience: ApiAudience::Web,
+            include_profile: false,
             cut: Some(cut),
         },
     ))
