@@ -67,7 +67,8 @@ pub fn private(response: impl IntoResponse) -> Response {
 }
 
 pub async fn web_cache_headers(req: Request, next: Next) -> Response {
-    if req.method() != Method::GET || !req.uri().path().starts_with(WEB_PREFIX) {
+    let head = req.method() == Method::HEAD;
+    if (!head && req.method() != Method::GET) || !req.uri().path().starts_with(WEB_PREFIX) {
         return next.run(req).await;
     }
     let requested_version = requested_version(req.uri().query());
@@ -89,6 +90,13 @@ pub async fn web_cache_headers(req: Request, next: Next) -> Response {
     } else {
         LIVE_CACHE_CONTROL
     };
+    // The HEAD body is dropped after this layer; skip buffering and
+    // hashing it for an ETag.
+    if head {
+        let mut response = with_cache_control(response, cache_control);
+        ensure_vary_accept_encoding(response.headers_mut());
+        return response;
+    }
 
     let precomputed = response
         .extensions()
@@ -142,7 +150,7 @@ pub async fn web_cache_headers(req: Request, next: Next) -> Response {
     Response::from_parts(parts, body)
 }
 
-fn with_cache_control(mut response: Response, value: &'static str) -> Response {
+pub(super) fn with_cache_control(mut response: Response, value: &'static str) -> Response {
     let headers = response.headers_mut();
     headers.remove(ETAG);
     headers.insert(CACHE_CONTROL, HeaderValue::from_static(value));
@@ -160,14 +168,15 @@ fn requested_version(query: Option<&str>) -> Option<i64> {
 /// A strong ETag: the first 16 bytes of SHA-256 over the wire bytes, hex.
 /// The API cache digests precompressed values with this same function.
 pub(crate) fn strong_etag(bytes: &[u8]) -> HeaderValue {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
-    let mut tag = String::with_capacity(34);
-    tag.push('"');
-    for byte in &digest[..16] {
-        tag.push_str(&format!("{byte:02x}"));
+    let mut tag = [b'"'; 34];
+    let (pairs, _) = tag[1..33].as_chunks_mut::<2>();
+    for (pair, &byte) in pairs.iter_mut().zip(&digest[..16]) {
+        pair[0] = HEX[(byte >> 4) as usize];
+        pair[1] = HEX[(byte & 15) as usize];
     }
-    tag.push('"');
-    HeaderValue::from_str(&tag).expect("hex etag is a valid header value")
+    HeaderValue::from_bytes(&tag).expect("hex etag is a valid header value")
 }
 
 /// `If-None-Match` uses weak comparison (RFC 9110 §13.1.2): a `W/` prefix
@@ -198,12 +207,13 @@ fn ensure_vary_accept_encoding(headers: &mut HeaderMap) {
 mod tests {
     use super::*;
     use crate::api::access_log::ProxyTrust;
-    use crate::api::cache::{ApiCache, finish_event_update};
+    use crate::api::cache::ApiCache;
     use crate::api::handler::web::tests::{
         NORMAL_EVENT, WORLD_BLOOM_EVENT, test_state, test_state_with_cache,
     };
     use crate::api::json::EncodedJson;
     use crate::api::router::build_router;
+    use crate::cache_epoch::finish_event_update;
     use crate::config::ApiCacheConfig;
     use crate::model::enums::SekaiServerRegion;
     use axum::Router;
@@ -269,7 +279,7 @@ mod tests {
         assert_eq!(requested_version(Some("vv=1&_t=2")), None);
 
         let etag = strong_etag(b"payload");
-        assert_eq!(etag, strong_etag(b"payload"));
+        assert_eq!(etag, "\"239f59ed55e737c77147cf55ad0c1b03\"");
         assert_ne!(etag, strong_etag(b"payload2"));
         let tag = etag.to_str().unwrap().to_owned();
         assert_eq!(tag.len(), 34);
@@ -539,6 +549,18 @@ mod tests {
                     "{path}"
                 );
                 assert!(header(&response, "etag").is_none(), "{path}");
+                let head = router
+                    .clone()
+                    .oneshot(Request::head(&path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(head.status(), status, "{path}");
+                assert_eq!(
+                    header(&head, "cache-control"),
+                    Some(PRIVATE_CACHE_CONTROL),
+                    "{path}"
+                );
+                assert!(body(head).await.is_empty());
             }
 
             let missing = get_with(&router, &format!("{base}/total/details/rank/0"), &[]).await;
@@ -548,6 +570,106 @@ mod tests {
                 Some(UNCACHEABLE_CACHE_CONTROL)
             );
             assert!(header(&missing, "etag").is_none());
+        });
+    }
+
+    #[test]
+    fn leaderboard_http_contract_for_both_scopes() {
+        run(|| async {
+            let state = test_state(true).await;
+            let router = build_router(state.clone(), trust());
+            for (event, scope, score) in [
+                (NORMAL_EVENT, "total", 1300),
+                (WORLD_BLOOM_EVENT, "world-bloom/17", 2300),
+            ] {
+                let uid = state
+                    .anonymizer()
+                    .public_user_id(SekaiServerRegion::Jp, event, "100");
+                let base = format!("/api/v2/web/events/jp/{event}/leaderboards/{scope}");
+                for path in [
+                    "replay/overview?at=1710000060&interval=60",
+                    "details/rank/1?at=1710000060&interval=60&includeTrace=true&includePlayerTrace=true",
+                    "users/search?name=Alpha",
+                ] {
+                    let uri = format!("{base}/{path}");
+                    let response = get_with(&router, &uri, &[]).await;
+                    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                    assert_eq!(header(&response, "cache-control"), Some(LIVE_CACHE_CONTROL));
+                    let data: serde_json::Value =
+                        sonic_rs::from_slice(&body(response).await).unwrap();
+                    if path.starts_with("users/") {
+                        assert_eq!(data["items"][0]["userId"], uid);
+                        assert_eq!(data["items"][0]["name"], "Alpha");
+                        continue;
+                    }
+                    assert_eq!(data["meta"]["scope"], scope);
+                    assert_eq!(data["windowEnd"], 1_710_000_060);
+                    let item = if path.starts_with("details/") {
+                        for field in ["rankTrace", "playerTrace"] {
+                            assert_eq!(data[field].as_array().unwrap().len(), 2);
+                            assert_eq!(data[field][0]["userId"], uid);
+                        }
+                        &data["current"]
+                    } else {
+                        &data["topRankings"][0]
+                    };
+                    assert_eq!(item["rankData"]["userId"], uid);
+                    assert_eq!(item["rankData"]["score"], score);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn web_privacy_precedes_local_and_shared_response_caches() {
+        run(|| async {
+            let Ok(url) = std::env::var("HARUKI_COVERAGE_REDIS_URL") else {
+                return;
+            };
+            let conn = redis::aio::ConnectionManager::new(redis::Client::open(url).unwrap())
+                .await
+                .unwrap();
+            let cache = || {
+                ApiCache::new(
+                    vec![conn.clone()],
+                    ApiCacheConfig {
+                        enabled: true,
+                        latest_rank_ttl_secs: 60,
+                        local_value_ttl_ms: 60_000,
+                        ..Default::default()
+                    },
+                )
+            };
+            let shared = cache();
+            let on = build_router(
+                test_state_with_cache(true, Some(shared.clone())).await,
+                trust(),
+            );
+            let off = build_router(test_state_with_cache(false, Some(shared)).await, trust());
+            let other = test_state_with_cache(false, Some(cache())).await;
+            let proxy = crate::api::router::web_v2_routes(&other, trust()).with_state(other);
+            for scope in [
+                format!("{NORMAL_EVENT}/leaderboards/total"),
+                format!("{WORLD_BLOOM_EVENT}/leaderboards/world-bloom/17"),
+            ] {
+                for path in ["users/search?name=Alpha", "replay/overview?at=1710000060"] {
+                    let uri = format!("/api/v2/web/events/jp/{scope}/{path}");
+                    assert_eq!(
+                        get_with(&on, &uri, &[]).await.status(),
+                        StatusCode::OK,
+                        "{uri}"
+                    );
+                    for router in [&off, &proxy] {
+                        let response = get_with(router, &uri, &[]).await;
+                        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+                        assert!(
+                            String::from_utf8(body(response).await.to_vec())
+                                .unwrap()
+                                .contains("privacy.uid_anonymization.enabled")
+                        );
+                    }
+                }
+            }
         });
     }
 

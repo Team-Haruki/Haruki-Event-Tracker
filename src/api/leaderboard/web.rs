@@ -1,14 +1,14 @@
 use serde::Deserialize;
 
+use super::overview::{
+    build_overview, build_overview_until, build_world_bloom_overview,
+    build_world_bloom_overview_until, overview_status,
+};
+use super::response_cache::{cached_overview_bytes, cached_trace_rows};
 use crate::api::cache::CachedJson;
 use crate::api::error::ApiError;
 use crate::api::extract::{ApiAudience, prepare_audience_user_id_mode, resolve_region_engine};
-use crate::api::handler::web::{
-    build_overview, build_overview_until, build_world_bloom_overview,
-    build_world_bloom_overview_until, cached_overview_bytes, cached_trace_rows, overview_status,
-};
-use crate::api::json::{EncodedJson, Json};
-use crate::api::state::AppState;
+use crate::api::state::QueryState;
 use crate::db::engine::DatabaseEngine;
 use crate::db::query::heartbeat::fetch_time_id_timestamp;
 use crate::db::query::user::get_user_data;
@@ -22,7 +22,7 @@ use crate::model::trace_columns::{TraceFormat, TracePayload};
 
 use super::snapshot::{
     SnapshotBuildRequest, build_rank_snapshots_response, resolve_rank_cut, resolve_user_rank,
-    snapshot_shows_user,
+    resolve_versioned_rank_cut, snapshot_shows_user,
 };
 use super::trace::{SubjectTraceQuery, build_subject_trace_columns_json, build_subject_trace_json};
 use super::util::{interval_seconds, meta, positive_timestamp, user_id_of_rank_data};
@@ -123,20 +123,20 @@ impl serde::Serialize for RawJsonText {
 }
 
 pub(crate) async fn web_overview_part_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     part: OverviewPart,
     query: OverviewQuery,
     prefer_gzip: bool,
-) -> Result<EncodedJson, ApiError> {
+) -> Result<CachedJson, ApiError> {
     let interval = interval_seconds(query.interval);
     let at = positive_timestamp(query.at);
     let (region, engine) = resolve_region_engine(&state, &server)?;
     // The per-epoch commit cut (#80) fixes both which rows are read and,
     // through its sample's timestamp, where the growth window ends.
-    let cut = Box::pin(resolve_rank_cut(
+    let (cut, cut_epoch) = Box::pin(resolve_versioned_rank_cut(
         &state,
         &server,
         &engine,
@@ -181,13 +181,9 @@ pub(crate) async fn web_overview_part_for_scope(
         fetch,
     )
     .await?;
-    // A live read without a pinned cut (no samples yet) ends its window at
-    // the wall clock: it is not a function of the version, so never claim one.
-    Ok(if at.is_none() && cut.as_of_time_id.is_none() {
-        encoded.at_epoch(None)
-    } else {
-        encoded
-    })
+    // The cut and projected response are read separately, so a flush can
+    // advance the cache between them.
+    Ok(encoded.matching_epoch(cut_epoch))
 }
 
 pub(crate) const WEB_OVERVIEW_PREFIX: &str = "web:v2";
@@ -197,7 +193,7 @@ const AS_OF_OVERVIEW_PREFIX: &str = "web:v2:asof";
 /// JSON. Live: the window ends at the newest ranking sample; with `at`: at
 /// `at`, as for the replay overview.
 async fn as_of_overview_bytes(
-    state: &AppState,
+    state: &QueryState,
     server: &str,
     (region, engine): (SekaiServerRegion, &DatabaseEngine),
     event_id: i64,
@@ -265,20 +261,20 @@ pub(crate) struct WebStatusSchema {
 /// without a cache epoch bump (idle and error heartbeats) and carries
 /// `timeAgo`, so it is never versioned.
 pub(crate) async fn web_status_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     query: OverviewQuery,
-) -> Result<Json<WebStatusSchema>, ApiError> {
+) -> Result<WebStatusSchema, ApiError> {
     let at = positive_timestamp(query.at);
     let (_, engine) = resolve_region_engine(&state, &server)?;
     let status = overview_status(&engine, event_id, at).await?;
     let now = at.unwrap_or_else(|| chrono::Utc::now().timestamp());
-    Ok(Json(WebStatusSchema {
+    Ok(WebStatusSchema {
         meta: meta(&server, event_id, character_id, now),
         status,
-    }))
+    })
 }
 
 fn overview_suffix(
@@ -360,14 +356,14 @@ fn validate_raw_uid(raw: &str) -> Result<&str, ApiError> {
 }
 
 pub(crate) async fn web_overview_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     query: OverviewQuery,
     cache_prefix: &str,
     prefer_gzip: bool,
-) -> Result<EncodedJson, ApiError> {
+) -> Result<CachedJson, ApiError> {
     let interval = interval_seconds(query.interval);
     let at = positive_timestamp(query.at);
     let end_time = at.unwrap_or_else(|| chrono::Utc::now().timestamp());
@@ -418,13 +414,13 @@ pub(crate) async fn web_overview_for_scope(
 }
 
 pub(crate) async fn web_rank_detail_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     rank: i64,
     query: WebDetailQuery,
-) -> Result<Json<WebRankDetailResponseSchema>, ApiError> {
+) -> Result<WebRankDetailResponseSchema, ApiError> {
     if rank <= 0 {
         return Err(ApiError::BadRequest("rank must be positive".into()));
     }
@@ -483,7 +479,7 @@ pub(crate) async fn web_rank_detail_for_scope(
         )
         .await?;
     }
-    Ok(Json(WebRankDetailResponseSchema {
+    Ok(WebRankDetailResponseSchema {
         meta: snapshot.meta,
         current: item.current,
         previous: item.previous,
@@ -494,20 +490,20 @@ pub(crate) async fn web_rank_detail_for_scope(
         interval_seconds: snapshot.interval_seconds,
         window_start: snapshot.window_start,
         window_end: snapshot.window_end,
-    }))
+    })
 }
 
 /// `details/user/{id}`: `id` is a public `unique_id` unless
 /// `idType=uid`, in which case it is a raw upstream UID and the response
 /// reveals that one player's raw UID (see `web_user_detail_by_raw_uid`).
 pub(crate) async fn web_user_detail_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     user_id: String,
     query: WebDetailQuery,
-) -> Result<Json<WebUserDetailResponseSchema>, ApiError> {
+) -> Result<WebUserDetailResponseSchema, ApiError> {
     if query.looks_up_raw_uid(&user_id)? {
         web_user_detail_by_raw_uid(state, server, event_id, character_id, user_id, query).await
     } else {
@@ -518,12 +514,12 @@ pub(crate) async fn web_user_detail_for_scope(
 /// `check-room?userId=<raw uid>`: the web counterpart of the cloud
 /// check-room, keyed by the exact upstream UID the caller typed.
 pub(crate) async fn web_check_room_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     query: WebDetailQuery,
-) -> Result<Json<WebUserDetailResponseSchema>, ApiError> {
+) -> Result<WebUserDetailResponseSchema, ApiError> {
     let raw = query
         .user_id
         .clone()
@@ -536,22 +532,18 @@ pub(crate) async fn web_check_room_for_scope(
 /// for it, then swap the raw UID back in for the subject only. Neighbours
 /// and the cache never see the raw value; an untracked UID is a plain 404.
 async fn web_user_detail_by_raw_uid(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     raw_user_id: String,
     query: WebDetailQuery,
-) -> Result<Json<WebUserDetailResponseSchema>, ApiError> {
+) -> Result<WebUserDetailResponseSchema, ApiError> {
     let raw = validate_raw_uid(&raw_user_id)?.to_owned();
     let (region, _) = resolve_region_engine(&state, &server)?;
-    if !state.anonymizer().is_enabled() {
-        return Err(ApiError::BadRequest(
-            "web API requires privacy.uid_anonymization.enabled".into(),
-        ));
-    }
+    crate::api::extract::require_web_anonymization(&state)?;
     let unique_id = state.anonymizer().public_user_id(region, event_id, &raw);
-    let Json(mut detail) = web_user_detail_by_unique_id(
+    let mut detail = web_user_detail_by_unique_id(
         state,
         server,
         event_id,
@@ -565,7 +557,7 @@ async fn web_user_detail_by_raw_uid(
         user_id: raw,
         unique_id,
     });
-    Ok(Json(detail))
+    Ok(detail)
 }
 
 /// Raw-UID lookups are rare and never cached, so the spliced trace is
@@ -613,13 +605,13 @@ fn reveal_rank_data(data: &mut RecordedRankData, unique_id: &str, raw: &str) {
 }
 
 async fn web_user_detail_by_unique_id(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     user_id: String,
     query: WebDetailQuery,
-) -> Result<Json<WebUserDetailResponseSchema>, ApiError> {
+) -> Result<WebUserDetailResponseSchema, ApiError> {
     let trace_format = query.trace_format()?;
     let at = positive_timestamp(query.at);
     let (rank, cut) = Box::pin(resolve_user_rank(
@@ -694,7 +686,7 @@ async fn web_user_detail_by_unique_id(
         Some(item) => (item.current, item.previous, item.next),
         None => (None, None, None),
     };
-    Ok(Json(WebUserDetailResponseSchema {
+    Ok(WebUserDetailResponseSchema {
         meta: snapshot.meta,
         subject: None,
         ranked,
@@ -703,13 +695,13 @@ async fn web_user_detail_by_unique_id(
         next,
         player_trace,
         profile,
-    }))
+    })
 }
 
 /// The detail's trace in the requested wire form, each spliced from its
 /// own cached bytes without decoding rows per request.
 async fn detail_trace_in_format(
-    state: &AppState,
+    state: &QueryState,
     server: &str,
     event_id: i64,
     character_id: Option<i64>,
@@ -765,7 +757,7 @@ fn detail_trace(trace: Result<CachedJson, ApiError>) -> Result<TraceRows, ApiErr
 /// `detail_trace` for the cached columns object.
 fn detail_trace_columns(trace: Result<bytes::Bytes, ApiError>) -> Result<TracePayload, ApiError> {
     match trace {
-        Ok(json) => TracePayload::columns_from_json(&json).map_err(|err| {
+        Ok(json) => TracePayload::columns_from_bytes(json).map_err(|err| {
             tracing::warn!(%err, "cached trace columns are unusable");
             ApiError::ServiceUnavailable("api cache decode failed".into())
         }),
@@ -792,9 +784,7 @@ fn detail_trace_query(query: &WebDetailQuery, subject_type: &str) -> SubjectTrac
 mod tests {
     use super::*;
     use crate::api::limiter::ApiQueryLimiter;
-    use crate::api::realtime::RealtimeHub;
-    use crate::api::state::AppState;
-    use crate::api::ws_ticket::WsTicketStore;
+    use crate::api::state::QueryState;
     use crate::config::ApiQueryConfig;
     use crate::db::query::web::tests::{
         seed_normal_event_with_history, seed_player_pushed_out,
@@ -803,18 +793,17 @@ mod tests {
     use crate::db::schema::create_event_tables;
     use crate::model::enums::SekaiServerRegion;
     use crate::privacy::UidAnonymizer;
-    use axum::response::IntoResponse;
     use std::collections::HashMap;
     use std::sync::Arc;
 
     const NORMAL_EVENT: i64 = 811;
     const WORLD_BLOOM_EVENT: i64 = 812;
 
-    async fn test_state() -> AppState {
+    async fn test_state() -> QueryState {
         test_state_with_anonymizer(UidAnonymizer::enabled("salt")).await
     }
 
-    async fn test_state_with_anonymizer(anonymizer: UidAnonymizer) -> AppState {
+    async fn test_state_with_anonymizer(anonymizer: UidAnonymizer) -> QueryState {
         let engine = sqlite_engine().await;
         create_event_tables(&engine, SekaiServerRegion::Jp, NORMAL_EVENT, false)
             .await
@@ -824,18 +813,15 @@ mod tests {
             .await
             .unwrap();
         seed_world_bloom_event_with_history(&engine, WORLD_BLOOM_EVENT).await;
-        AppState::new(
+        QueryState::new(
             HashMap::from([(SekaiServerRegion::Jp, Arc::new(engine))]),
             None,
             ApiQueryLimiter::new(ApiQueryConfig::default(), [SekaiServerRegion::Jp]),
             anonymizer,
-            None,
-            RealtimeHub::new(),
-            WsTicketStore::default(),
         )
     }
 
-    fn unique(state: &AppState, event_id: i64, raw: &str) -> String {
+    fn unique(state: &QueryState, event_id: i64, raw: &str) -> String {
         state
             .anonymizer()
             .public_user_id(SekaiServerRegion::Jp, event_id, raw)
@@ -886,7 +872,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                        assert!(replay.into_response().status().is_success());
+                        assert!(!replay.bytes.is_empty());
 
                         let live = web_overview_for_scope(
                             state.clone(),
@@ -902,7 +888,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                        assert!(live.into_response().status().is_success());
+                        assert!(!live.bytes.is_empty());
 
                         let world = web_overview_for_scope(
                             state,
@@ -918,7 +904,7 @@ mod tests {
                         )
                         .await
                         .unwrap();
-                        assert!(world.into_response().status().is_success());
+                        assert!(!world.bytes.is_empty());
                     });
             })
             .unwrap()
@@ -938,8 +924,7 @@ mod tests {
             detail_query(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert!(detail.current.is_some());
         assert!(detail.previous.is_some());
         assert!(detail.next.is_some());
@@ -956,16 +941,14 @@ mod tests {
             detail_query(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert!(world.current.is_some());
         assert!(!world.rank_trace.is_empty());
 
         let error =
             web_rank_detail_for_scope(state, "jp".into(), NORMAL_EVENT, None, 0, detail_query())
                 .await
-                .err()
-                .expect("non-positive rank must fail");
+                .expect_err("non-positive rank must fail");
         assert!(matches!(error, ApiError::BadRequest(_)));
     }
 
@@ -981,8 +964,7 @@ mod tests {
             detail_query(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert!(detail.current.is_some());
         assert!(detail.subject.is_none());
         let profile = detail.profile.unwrap();
@@ -1003,8 +985,7 @@ mod tests {
             without_trace,
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert!(world.current.is_some());
         assert!(world.profile.is_none());
         assert!(world.player_trace.is_empty());
@@ -1027,8 +1008,7 @@ mod tests {
                 live_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             // Never Delta, who holds Gamma's last rank now.
             assert!(!detail.ranked);
             assert!(detail.current.is_none());
@@ -1058,8 +1038,7 @@ mod tests {
                 live_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert!(!by_uid.ranked);
             assert!(by_uid.current.is_none());
             assert_eq!(by_uid.subject.unwrap().user_id, "300");
@@ -1073,8 +1052,7 @@ mod tests {
                 live_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert!(delta.ranked);
             assert_eq!(
                 delta
@@ -1110,8 +1088,7 @@ mod tests {
             let rank =
                 web_rank_detail_for_scope(state.clone(), "jp".into(), event, chapter, 1, query)
                     .await
-                    .unwrap()
-                    .0;
+                    .unwrap();
             assert!(rank.current.is_some());
             assert!(rank.rank_trace.is_empty());
             assert!(rank.player_trace.is_empty());
@@ -1127,8 +1104,7 @@ mod tests {
                 query,
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert!(user.ranked);
             assert!(user.current.is_some());
             assert!(user.player_trace.is_empty());
@@ -1145,8 +1121,7 @@ mod tests {
                 query,
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert_eq!(user.player_trace.rows().len(), 1);
         }
 
@@ -1171,8 +1146,7 @@ mod tests {
         let detail =
             web_check_room_for_scope(state.clone(), "jp".into(), NORMAL_EVENT, None, query)
                 .await
-                .unwrap()
-                .0;
+                .unwrap();
         let subject = detail.subject.clone().unwrap();
         assert_eq!(subject.user_id, "100");
         assert_eq!(subject.unique_id, expected_unique);
@@ -1209,8 +1183,7 @@ mod tests {
             by_type,
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(via_detail.subject, detail.subject);
 
         // World Bloom scope resolves through the same users table.
@@ -1224,8 +1197,7 @@ mod tests {
             world,
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(world_detail.subject.unwrap().user_id, "100");
 
         // Validation and misses.
@@ -1277,8 +1249,7 @@ mod tests {
                 detail_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert_eq!(by_uid.subject.as_ref().unwrap().unique_id, public_id);
             assert_eq!(user_id_of(by_uid.current.as_ref().unwrap()), "100");
             assert!(!by_uid.player_trace.is_empty());
@@ -1292,8 +1263,7 @@ mod tests {
                 detail_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert!(by_unique.subject.is_none());
             assert_eq!(user_id_of(by_unique.current.as_ref().unwrap()), public_id);
         }
@@ -1323,8 +1293,7 @@ mod tests {
                 detail_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             // `traceFormat=rows` and an absent param are the same bytes.
             let explicit_rows = web_rank_detail_for_scope(
                 state.clone(),
@@ -1338,8 +1307,7 @@ mod tests {
                 },
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             let rows_json = sonic_rs::to_string(&rows).unwrap();
             assert_eq!(sonic_rs::to_string(&explicit_rows).unwrap(), rows_json);
             assert!(rows_json.contains(r#""rankTrace":[{"#), "{rows_json}");
@@ -1354,8 +1322,7 @@ mod tests {
                 columns_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             let columns_json = sonic_rs::to_string(&columns).unwrap();
             assert!(
                 columns_json.contains(r#""rankTrace":{"format":"columns","n":"#),
@@ -1389,8 +1356,7 @@ mod tests {
                 detail_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             let user_columns = web_user_detail_for_scope(
                 state.clone(),
                 "jp".into(),
@@ -1400,8 +1366,7 @@ mod tests {
                 columns_query(),
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert_eq!(user_columns.player_trace.format(), TraceFormat::Columns);
             assert_eq!(
                 rows_of(&user_columns.player_trace),
@@ -1422,8 +1387,7 @@ mod tests {
                 increment,
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert_eq!(increment.player_trace.format(), TraceFormat::Columns);
             assert_eq!(increment.player_trace.rows().len(), 1);
             let mut exhausted = columns_query();
@@ -1431,8 +1395,7 @@ mod tests {
             let exhausted =
                 web_rank_detail_for_scope(state.clone(), "jp".into(), event, chapter, 1, exhausted)
                     .await
-                    .unwrap()
-                    .0;
+                    .unwrap();
             assert!(exhausted.rank_trace.is_empty());
             assert!(exhausted.player_trace.is_empty());
             let json = sonic_rs::to_string(&exhausted).unwrap();
@@ -1450,8 +1413,7 @@ mod tests {
                 by_uid,
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert_eq!(by_uid.player_trace.format(), TraceFormat::Columns);
             let json = sonic_rs::to_string(&by_uid).unwrap();
             assert!(json.contains(r#""users":["100"]"#), "{json}");
@@ -1539,8 +1501,7 @@ mod tests {
                 query,
             )
             .await
-            .unwrap()
-            .0;
+            .unwrap();
             assert!(detail.ranked);
             let profile = detail
                 .profile
@@ -1574,8 +1535,7 @@ mod tests {
             live_query(),
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(detail.profile.unwrap().name, "Beta");
     }
 

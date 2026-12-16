@@ -18,6 +18,7 @@ struct Inner {
     cfg: ApiQueryConfig,
     global_trace: Option<Arc<Semaphore>>,
     per_server_trace: HashMap<SekaiServerRegion, Arc<Semaphore>>,
+    user_search: Semaphore,
 }
 
 pub struct QueryPermit {
@@ -47,6 +48,10 @@ impl ApiQueryLimiter {
         };
         Self {
             inner: Arc::new(Inner {
+                user_search: Semaphore::new(
+                    cfg.user_search_max_concurrency
+                        .clamp(1, Semaphore::MAX_PERMITS),
+                ),
                 cfg,
                 global_trace,
                 per_server_trace,
@@ -73,6 +78,12 @@ impl ApiQueryLimiter {
 
     pub fn batch_trace_fill_concurrency(&self) -> usize {
         self.inner.cfg.batch_trace_fill_concurrency.max(1)
+    }
+
+    pub fn try_acquire_user_search(&self) -> Result<tokio::sync::SemaphorePermit<'_>, ApiError> {
+        self.inner.user_search.try_acquire().map_err(|_| {
+            ApiError::ServiceUnavailable("user search concurrency limit reached".into())
+        })
     }
 }
 
@@ -126,6 +137,7 @@ mod tests {
                 trace_per_server_max_concurrency: 1,
                 acquire_timeout_ms: 1,
                 batch_trace_fill_concurrency: 3,
+                ..ApiQueryConfig::default()
             },
             [SekaiServerRegion::Jp],
         );

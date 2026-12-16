@@ -56,7 +56,7 @@ const BOUND_TIME: &str = "edge_b";
 
 /// Inclusive `[start, end]` timestamp window; either side may be open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TimeWindow {
+pub(super) struct TimeWindow {
     pub start: Option<i64>,
     pub end: Option<i64>,
 }
@@ -94,12 +94,12 @@ fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Edge {
+pub(super) enum Edge {
     Earliest,
     Latest,
 }
 
-pub(crate) struct EdgeSpec<'a> {
+pub(super) struct EdgeSpec<'a> {
     /// Picks the key-table form (`db::query::keys`).
     pub backend: DatabaseBackend,
     /// Ranking table (`event_<id>` or `wl_<id>`).
@@ -122,12 +122,12 @@ pub(crate) struct EdgeSpec<'a> {
 
 /// `(SELECT time_id FROM <time> WHERE timestamp >= start ORDER BY timestamp
 /// LIMIT 1)`: the smallest `time_id` inside a window starting at `start`.
-pub(crate) fn time_id_lower_bound(time_tbl: &'static str, start: i64) -> Expr {
+pub(super) fn time_id_lower_bound(time_tbl: &'static str, start: i64) -> Expr {
     time_id_bound(time_tbl, start, Edge::Earliest)
 }
 
 /// The largest `time_id` inside a window ending at `end`.
-pub(crate) fn time_id_upper_bound(time_tbl: &'static str, end: i64) -> Expr {
+pub(super) fn time_id_upper_bound(time_tbl: &'static str, end: i64) -> Expr {
     time_id_bound(time_tbl, end, Edge::Latest)
 }
 
@@ -153,7 +153,7 @@ fn time_id_bound(time_tbl: &'static str, ts: i64, edge: Edge) -> Expr {
 /// already filters `time_tbl.timestamp` by the same window, so the ranking
 /// table's `(…, time_id)` indexes can range-scan instead of probing the
 /// time table for every history row.
-pub(crate) fn and_where_time_id_within(
+pub(super) fn and_where_time_id_within(
     stmt: &mut SelectStatement,
     time_id_col: Expr,
     time_tbl: &'static str,
@@ -173,7 +173,7 @@ pub(crate) fn and_where_time_id_within(
 
 /// One `(key, time_id)` row per requested key, `time_id` being the key's
 /// first/last row in the window (NULL when it has none).
-pub(crate) fn edge_keys_select(spec: &EdgeSpec<'_>) -> SelectStatement {
+pub(super) fn edge_keys_select(spec: &EdgeSpec<'_>) -> SelectStatement {
     let keys_alias = Alias::new(KEYS_ALIAS);
     let e = Alias::new(INNER_TBL);
     let t = Alias::new(INNER_TIME);

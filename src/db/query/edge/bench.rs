@@ -358,7 +358,8 @@ async fn seeded(engine: &DatabaseEngine) -> bool {
     let probe = Statement::from_string(
         DatabaseBackend::Postgres,
         format!(
-            "SELECT COUNT(*) AS n FROM pg_indexes WHERE indexname = 'idx_{EVENT_ID}_time_score'"
+            "SELECT COUNT(*) AS n FROM pg_indexes WHERE schemaname = current_schema() \
+             AND indexname = 'idx_{EVENT_ID}_time_rank'"
         ),
     );
     Count::find_by_statement(probe)

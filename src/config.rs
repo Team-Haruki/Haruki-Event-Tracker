@@ -23,6 +23,7 @@ pub struct TrackerConfig {
     pub border_fetch_interval_secs: u64,
     pub flush_interval_secs: u64,
     pub flush_max_rows: usize,
+    pub pending_max_bytes: usize,
     pub flush_hot_ranks: u64,
 }
 
@@ -37,6 +38,7 @@ impl Default for TrackerConfig {
             border_fetch_interval_secs: 0,
             flush_interval_secs: 0,
             flush_max_rows: 2000,
+            pending_max_bytes: 64 * 1024 * 1024,
             flush_hot_ranks: 0,
         }
     }
@@ -113,6 +115,7 @@ pub struct ApiQueryConfig {
     pub trace_global_max_concurrency: usize,
     pub acquire_timeout_ms: u64,
     pub batch_trace_fill_concurrency: usize,
+    pub user_search_max_concurrency: usize,
 }
 
 impl Default for ApiQueryConfig {
@@ -122,6 +125,7 @@ impl Default for ApiQueryConfig {
             trace_global_max_concurrency: 32,
             acquire_timeout_ms: 1500,
             batch_trace_fill_concurrency: 4,
+            user_search_max_concurrency: 8,
         }
     }
 }
@@ -220,10 +224,10 @@ impl Default for ClusterConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct CloudApiConfig {
-    /// Bearer tokens accepted on `/api/v2/cloud/*`. A non-empty list makes
-    /// the token mandatory; an empty list keeps the group open (logged at
-    /// startup) for pre-cluster deployments.
+    /// Bearer tokens accepted on `/api/v2/cloud/*`.
     pub tokens: Vec<String>,
+    /// Allow access without a token when the token list is empty.
+    pub allow_unauthenticated: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -242,6 +246,8 @@ pub struct RealtimeConfig {
     pub ws_ping_interval_secs: u64,
     /// A socket that sent no frame (pong included) for this long is closed.
     pub ws_idle_timeout_secs: u64,
+    pub ws_max_connections: usize,
+    pub ws_max_subscriptions_per_connection: usize,
 }
 
 impl Default for RealtimeConfig {
@@ -251,6 +257,8 @@ impl Default for RealtimeConfig {
             online_broadcast_interval_secs: 2,
             ws_ping_interval_secs: 30,
             ws_idle_timeout_secs: 75,
+            ws_max_connections: 4096,
+            ws_max_subscriptions_per_connection: 32,
         }
     }
 }

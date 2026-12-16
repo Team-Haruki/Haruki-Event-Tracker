@@ -3,7 +3,7 @@ use futures::StreamExt;
 use futures::stream;
 
 use crate::api::extract::{ApiAudience, prepare_audience_user_id_mode, resolve_region_engine};
-use crate::api::state::AppState;
+use crate::api::state::QueryState;
 use crate::db::query::score_samples::{ScoreSample, fetch_user_score_samples};
 use crate::model::api::CloudRankInfoSchema;
 
@@ -15,7 +15,7 @@ pub(super) const CLOUD_ROUND_METRICS_CACHE_PREFIX: &str =
     "cloud:v2:roundMetrics=v7-fullTraceRecoveryRt";
 
 pub(super) async fn enrich_cloud_rank_infos_with_trace_metrics(
-    state: &AppState,
+    state: &QueryState,
     server: &str,
     event_id: i64,
     character_id: Option<i64>,
@@ -254,8 +254,6 @@ fn positive_timestamp(timestamp: Option<i64>) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::api::limiter::ApiQueryLimiter;
-    use crate::api::realtime::RealtimeHub;
-    use crate::api::ws_ticket::WsTicketStore;
     use crate::config::ApiQueryConfig;
     use crate::db::query::user::PublicUserIdMode;
     use crate::db::query::web::tests::{
@@ -274,7 +272,7 @@ mod tests {
     const NORMAL_EVENT: i64 = 821;
     const WORLD_BLOOM_EVENT: i64 = 822;
 
-    async fn test_state() -> AppState {
+    async fn test_state() -> QueryState {
         let engine = sqlite_engine().await;
         create_event_tables(&engine, SekaiServerRegion::Jp, NORMAL_EVENT, false)
             .await
@@ -286,14 +284,11 @@ mod tests {
             .unwrap();
         seed_world_bloom_event_with_history(&engine, WORLD_BLOOM_EVENT).await;
         seed_player_pushed_out(&engine, WORLD_BLOOM_EVENT, Some(17), 3).await;
-        AppState::new(
+        QueryState::new(
             HashMap::from([(SekaiServerRegion::Jp, Arc::new(engine))]),
             None,
             ApiQueryLimiter::new(ApiQueryConfig::default(), [SekaiServerRegion::Jp]),
             UidAnonymizer::disabled(),
-            None,
-            RealtimeHub::new(),
-            WsTicketStore::default(),
         )
     }
 

@@ -100,10 +100,14 @@ pub async fn create_query_indexes(
         event_index(event_id, event_tbl, "time_rank", |idx| {
             idx.col(event::Column::TimeId).col(event::Column::Rank);
         }),
-        event_index(event_id, event_tbl, "time_score", |idx| {
-            idx.col(event::Column::TimeId).col(event::Column::Score);
-        }),
     ];
+    // No mounted route orders by score within a sample. The legacy score
+    // filter can scan that sample via time_rank. Keep existing indexes.
+    if backend == DatabaseBackend::MySql {
+        plain.push(event_index(event_id, event_tbl, "time_score", |idx| {
+            idx.col(event::Column::TimeId).col(event::Column::Score);
+        }));
+    }
 
     let users_tbl = intern(TableKind::EventUsers, event_id);
     // Equality column first, `user_id_key` second: `/users` filters paginate
@@ -533,7 +537,7 @@ mod tests {
     };
     use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr};
 
-    use crate::db::query::edge::tests::quiet_connect;
+    use crate::db::engine::DatabaseEngine;
     use crate::db::table_name::{TableKind, intern};
     use crate::model::enums::SekaiServerRegion;
 
@@ -571,6 +575,46 @@ mod tests {
         assert_eq!(covering_indexes(181, false).len(), 2);
     }
 
+    #[tokio::test]
+    async fn sqlite_bootstrap_keeps_historical_score_indexes_only() {
+        let conn = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let engine =
+            crate::db::engine::DatabaseEngine::from_connection(conn, DatabaseBackend::Sqlite);
+        let event = 9703;
+        let table = intern(TableKind::Event, event);
+        let score_index = format!("idx_{event}_time_score");
+        for existing in [false, true] {
+            create_event_tables(&engine, SekaiServerRegion::Jp, event, false)
+                .await
+                .unwrap();
+            let rows = engine
+                .conn()
+                .query_all_raw(sea_orm::Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    format!("SELECT name FROM pragma_index_list('{table}')"),
+                ))
+                .await
+                .unwrap();
+            let names = rows
+                .iter()
+                .map(|row| row.try_get_by_index::<String>(0).unwrap())
+                .collect::<Vec<_>>();
+            for suffix in ["rank_time", "user_time", "time_rank"] {
+                assert!(names.contains(&format!("idx_{event}_{suffix}")));
+            }
+            assert_eq!(names.contains(&score_index), existing);
+            if !existing {
+                engine
+                    .conn()
+                    .execute_unprepared(&format!(
+                        "CREATE INDEX {score_index} ON {table} (time_id, score)"
+                    ))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
     /// `HET_TEST_PG_URL=postgres://... cargo test --lib -- --ignored
     /// covering_indexes_on_postgres`.
     #[tokio::test]
@@ -580,24 +624,21 @@ mod tests {
             eprintln!("HET_TEST_PG_URL not set; skipping");
             return;
         };
-        let engine = quiet_connect(&url, DatabaseBackend::Postgres).await;
+        // The all-events scan must not race tables dropped by other PostgreSQL tests.
+        let schema = format!("het_covering_{:016x}", rand::random::<u64>());
+        let search_path = schema.clone();
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false)
+            .map_sqlx_postgres_opts(move |o| o.options([("search_path", &search_path)]));
+        let engine = DatabaseEngine::from_connection(
+            sea_orm::Database::connect(opts).await.unwrap(),
+            DatabaseBackend::Postgres,
+        );
         let conn = engine.conn();
+        conn.execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
         let (fresh, existing) = (9701, 9702);
-        for event_id in [fresh, existing] {
-            for kind in [
-                TableKind::WorldBloom,
-                TableKind::Event,
-                TableKind::EventUsers,
-                TableKind::TimeId,
-            ] {
-                conn.execute_unprepared(&format!(
-                    "DROP TABLE IF EXISTS {}",
-                    intern(kind, event_id)
-                ))
-                .await
-                .unwrap();
-            }
-        }
         async fn index_names(
             engine: &crate::db::engine::DatabaseEngine,
             event_id: i64,
@@ -622,7 +663,6 @@ mod tests {
             vec![
                 "idx_9701_rank_time_cov",
                 "idx_9701_time_rank",
-                "idx_9701_time_score",
                 "idx_9701_user_time_cov",
                 "idx_9701_wl_char_rank_time_cov",
                 "idx_9701_wl_char_time_rank",
@@ -633,11 +673,14 @@ mod tests {
         create_event_tables(&engine, SekaiServerRegion::Jp, fresh, true)
             .await
             .unwrap();
-        assert_eq!(names(fresh).await.len(), 7);
+        assert_eq!(names(fresh).await.len(), 6);
 
         // An event whose tables already carry the plain indexes keeps them
         // and gets no covering index from the bootstrap …
         create_event_tables(&engine, SekaiServerRegion::Jp, existing, true)
+            .await
+            .unwrap();
+        conn.execute_unprepared("CREATE INDEX idx_9702_time_score ON event_9702 (time_id, score)")
             .await
             .unwrap();
         for name in [
@@ -706,6 +749,12 @@ mod tests {
         assert_eq!(actions(&built), actions(&dry));
         assert!(built.iter().all(|r| r.size_bytes.is_some()));
         assert_eq!(names(existing).await.len(), 11);
+        assert!(
+            names(existing)
+                .await
+                .iter()
+                .any(|n| n == "idx_9702_time_score")
+        );
         conn.execute_unprepared(
             "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_9702_user_time_cov'::regclass",
         )
@@ -742,13 +791,10 @@ mod tests {
             Some(true)
         );
 
-        // Without an event, every event table in the database is visited.
+        // Without an event, every event table in this schema is visited.
         let all = create_covering_indexes(&engine, None, true).await.unwrap();
-        assert!(
-            all.iter()
-                .filter(|r| r.index.name.contains("_9701_") || r.index.name.contains("_9702_"))
-                .all(|r| r.action == CoveringIndexAction::Skipped)
-        );
+        assert_eq!(all.len(), 8);
+        assert!(all.iter().all(|r| r.action == CoveringIndexAction::Skipped));
         assert!(
             create_covering_indexes(&engine, Some(9703), true)
                 .await
@@ -771,6 +817,9 @@ mod tests {
                 .unwrap();
             }
         }
+        conn.execute_unprepared(&format!("DROP SCHEMA {schema}"))
+            .await
+            .unwrap();
     }
 
     #[test]

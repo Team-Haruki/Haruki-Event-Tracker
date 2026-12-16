@@ -8,3 +8,5 @@ pub mod repair;
 pub mod replication;
 pub mod schema;
 pub mod table_name;
+#[cfg(feature = "write-timing")]
+pub mod write_timing;

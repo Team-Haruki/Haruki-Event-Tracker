@@ -11,8 +11,8 @@ use haruki_event_tracker::db::engine::{DatabaseEngine, EngineRole};
 use haruki_event_tracker::db::maintenance;
 use haruki_event_tracker::db::repair::repair_time_ids;
 use haruki_event_tracker::db::schema::{CoveringIndexAction, create_covering_indexes};
+use haruki_event_tracker::masterdata::EventDataParser;
 use haruki_event_tracker::model::enums::SekaiServerRegion;
-use haruki_event_tracker::tracker::parser::EventDataParser;
 use haruki_event_tracker::{api, app, config, logger, shutdown};
 
 /// The release image is a musl build, whose malloc serialises allocations
@@ -68,9 +68,8 @@ async fn main() -> ExitCode {
     );
     tracing::info!("Powered by Haruki Dev Team");
     log_open_file_limit();
-    haruki_event_tracker::api::stats::spawn_aggregation_logger();
 
-    let ctx = match app::build(&cfg).await {
+    let mut ctx = match app::build(&cfg).await {
         Ok(ctx) => ctx,
         Err(err) => {
             tracing::error!(%err, "bootstrap failed");
@@ -78,6 +77,14 @@ async fn main() -> ExitCode {
         }
     };
 
+    ctx.start_statistics();
+    let status = serve(&cfg, ctx.state.clone()).await;
+    let ok = ctx.shutdown().await;
+    tracing::info!("bye");
+    if ok { status } else { ExitCode::FAILURE }
+}
+
+async fn serve(cfg: &config::Config, state: api::state::AppState) -> ExitCode {
     let (trust, bad_cidrs) = haruki_event_tracker::api::access_log::ProxyTrust::from_config(
         cfg.backend.enable_trust_proxy,
         &cfg.backend.trusted_proxies,
@@ -95,7 +102,7 @@ async fn main() -> ExitCode {
             "trust proxy enabled"
         );
     }
-    let router = api::router::build_router(ctx.state.clone(), std::sync::Arc::new(trust));
+    let router = api::router::build_router(state, std::sync::Arc::new(trust));
     let bind_target = format!("{}:{}", cfg.backend.host, cfg.backend.port);
     let addr = match resolve_addr(&bind_target).await {
         Ok(a) => a,
@@ -103,28 +110,18 @@ async fn main() -> ExitCode {
     };
 
     let handle = Handle::new();
-    tokio::spawn({
-        let handle = handle.clone();
-        async move {
-            shutdown::signal().await;
-            tracing::info!(
-                grace_secs = SHUTDOWN_GRACE.as_secs(),
-                "starting graceful shutdown"
-            );
-            handle.graceful_shutdown(Some(SHUTDOWN_GRACE));
-        }
-    });
-
     let make_service = router.into_make_service_with_connect_info::<SocketAddr>();
-    let serve_result = if cfg.backend.ssl {
-        // rustls 0.23 panics in `ServerConfig::builder()` when both `ring`
-        // and `aws_lc_rs` are present in the dep graph (they are, transitively)
-        // unless a default provider is explicitly installed. `install_default`
-        // returns Err if one was already set — harmless in either case.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let server = async {
+        let serve_result = if cfg.backend.ssl {
+            // rustls 0.23 panics in `ServerConfig::builder()` when both `ring`
+            // and `aws_lc_rs` are present in the dep graph (they are, transitively)
+            // unless a default provider is explicitly installed. `install_default`
+            // returns Err if one was already set — harmless in either case.
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-        let tls =
-            match RustlsConfig::from_pem_file(&cfg.backend.ssl_cert, &cfg.backend.ssl_key).await {
+            let tls = match RustlsConfig::from_pem_file(&cfg.backend.ssl_cert, &cfg.backend.ssl_key)
+                .await
+            {
                 Ok(c) => c,
                 Err(err) => {
                     tracing::error!(
@@ -136,28 +133,36 @@ async fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-        tracing::info!(addr = %addr, cert = %cfg.backend.ssl_cert, "HTTPS server listening");
-        axum_server::bind(addr)
-            .acceptor(RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor::new()))
-            .handle(handle)
-            .serve(make_service)
-            .await
-    } else {
-        tracing::info!(addr = %addr, "HTTP server listening");
-        axum_server::bind(addr)
-            .acceptor(NoDelayAcceptor::new())
-            .handle(handle)
-            .serve(make_service)
-            .await
+            tracing::info!(addr = %addr, cert = %cfg.backend.ssl_cert, "HTTPS server listening");
+            axum_server::bind(addr)
+                .acceptor(RustlsAcceptor::new(tls).acceptor(NoDelayAcceptor::new()))
+                .handle(handle.clone())
+                .serve(make_service)
+                .await
+        } else {
+            tracing::info!(addr = %addr, "HTTP server listening");
+            axum_server::bind(addr)
+                .acceptor(NoDelayAcceptor::new())
+                .handle(handle.clone())
+                .serve(make_service)
+                .await
+        };
+
+        if let Err(err) = serve_result {
+            tracing::error!(%err, "server error");
+            return ExitCode::FAILURE;
+        }
+        ExitCode::SUCCESS
     };
-
-    if let Err(err) = serve_result {
-        tracing::error!(%err, "server error");
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        _ = shutdown::signal() => {
+            tracing::info!(grace_secs = SHUTDOWN_GRACE.as_secs(), "starting graceful shutdown");
+            handle.graceful_shutdown(Some(SHUTDOWN_GRACE));
+            server.await
+        }
     }
-
-    shutdown::run(ctx.scheduler, ctx.trackers, ctx.dbs, ctx.state).await;
-    tracing::info!("bye");
-    ExitCode::SUCCESS
 }
 
 const REPAIR_TIME_IDS: &str = "repair-time-ids";

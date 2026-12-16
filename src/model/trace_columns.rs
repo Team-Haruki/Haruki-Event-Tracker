@@ -15,9 +15,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::api::{
-    RecordedRankData, RecordedRankingSchema, RecordedWorldBloomRankingSchema, TraceRows,
-};
+use super::ranking::{RecordedRankData, RecordedRankingSchema, RecordedWorldBloomRankingSchema};
+use super::trace_rows::{TraceRows, serialize_raw};
 
 /// The trace format a detail request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -356,17 +355,20 @@ pub enum TracePayload {
 pub struct RawColumns {
     n: usize,
     text: sonic_rs::FastStr,
-    value: sonic_rs::OwnedLazyValue,
 }
 
 impl RawColumns {
-    fn from_json(json: &[u8]) -> sonic_rs::Result<Self> {
-        let head: ColumnsHead = sonic_rs::from_slice(json)?;
-        let value: sonic_rs::LazyValue<'_> = sonic_rs::from_slice(json)?;
+    fn from_bytes(json: bytes::Bytes) -> sonic_rs::Result<Self> {
+        let head: ColumnsHead = sonic_rs::from_slice(&json)?;
+        let text = sonic_rs::FastStr::from_bytes(json)
+            .map_err(<sonic_rs::Error as serde::de::Error>::custom)?;
+        Ok(Self { n: head.n, text })
+    }
+
+    fn encode(columns: &TraceColumns) -> sonic_rs::Result<Self> {
         Ok(Self {
-            n: head.n,
-            text: value.as_raw_faststr(),
-            value: value.into(),
+            n: columns.n,
+            text: sonic_rs::to_string(columns)?.into(),
         })
     }
 
@@ -396,11 +398,16 @@ impl From<Vec<RecordedRankData>> for TracePayload {
 impl TracePayload {
     /// A cached columns object (the bytes `TraceColumns` serialized to).
     pub fn columns_from_json(json: &[u8]) -> sonic_rs::Result<Self> {
-        RawColumns::from_json(json).map(Self::Columns)
+        Self::columns_from_bytes(bytes::Bytes::copy_from_slice(json))
+    }
+
+    /// Retain the cache allocation for the lifetime of the response.
+    pub(crate) fn columns_from_bytes(json: bytes::Bytes) -> sonic_rs::Result<Self> {
+        RawColumns::from_bytes(json).map(Self::Columns)
     }
 
     pub fn from_columns(columns: &TraceColumns) -> sonic_rs::Result<Self> {
-        Self::columns_from_json(&sonic_rs::to_vec(columns)?)
+        RawColumns::encode(columns).map(Self::Columns)
     }
 
     /// Typed rows in the requested format.
@@ -456,7 +463,7 @@ impl TracePayload {
             Self::Columns(raw) => {
                 let mut columns = raw.decode()?;
                 columns.rename_user(from, to);
-                *raw = RawColumns::from_json(&sonic_rs::to_vec(&columns)?)?;
+                *raw = RawColumns::encode(&columns)?;
             }
         }
         Ok(())
@@ -470,7 +477,7 @@ impl Serialize for TracePayload {
     {
         match self {
             Self::Rows(rows) => rows.serialize(serializer),
-            Self::Columns(columns) => columns.value.serialize(serializer),
+            Self::Columns(columns) => serialize_raw(&columns.text, serializer),
         }
     }
 }
@@ -714,6 +721,26 @@ mod tests {
         assert!(TracePayload::default().is_empty());
         let columns = TracePayload::encode(rows.clone(), TraceFormat::Columns).unwrap();
         assert_eq!(json(&columns.rows()), json(&rows));
+    }
+
+    #[test]
+    fn cached_columns_share_the_buffer_and_preserve_wire_bytes() {
+        let rows = vec![normal(1, "alpha", 2, 3); 4096];
+        let columns = TraceColumns::from_rows(&rows);
+        let bytes = bytes::Bytes::from(sonic_rs::to_vec(&columns).unwrap());
+        let payload = TracePayload::columns_from_bytes(bytes.clone()).unwrap();
+        let TracePayload::Columns(raw) = &payload else {
+            panic!("expected columns")
+        };
+        assert_eq!(raw.text.as_ptr(), bytes.as_ptr());
+        assert_eq!(sonic_rs::to_vec(&payload).unwrap(), bytes);
+        assert_eq!(payload.to_rows().unwrap().len(), rows.len());
+        assert!(
+            TracePayload::columns_from_bytes(bytes::Bytes::from_static(
+                br#"{"format":"columns","n":1}{}"#
+            ))
+            .is_err()
+        );
     }
 
     #[test]

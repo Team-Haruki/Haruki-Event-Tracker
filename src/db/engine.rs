@@ -1,8 +1,13 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use tokio::time::Instant;
 
-use sea_orm::{ConnectOptions, Database, DatabaseBackend, DatabaseConnection, DbErr};
+use sea_orm::{
+    ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, DbErr,
+    Statement,
+};
 
 use crate::model::db_config::DbConfig;
 
@@ -17,9 +22,18 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-connection prepared-statement cache (sqlx default 100). Every cached
 /// statement pins a server-side plan; 32 covers the hot statement set.
 const DEFAULT_STATEMENT_CACHE_CAPACITY: u32 = 32;
-/// Writer flush cap: one hot flush is 6–7 round trips, so 5 s only fires
-/// when the link or the primary is actually stuck.
+/// PostgreSQL writer flush cap, including legacy multi-statement writes.
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// WAL length past which the writer checkpoints, outside the commit, once an
+/// operation's updates are published: 4,096 frames of 4 KiB pages. It is also
+/// every connection's `journal_size_limit`, so a restarted WAL is cut back to
+/// it and the file is longer whenever the live WAL is. Length left by a
+/// rolled-back spill or a foreign writer costs one early checkpoint.
+const WAL_CHECKPOINT_BYTES: u64 = 32 + 4096 * (4096 + 24);
+/// Commit-time fallback for a WAL that nobody checkpoints after a push
+/// (operator commands, a tracker that is not running).
+const WAL_BACKSTOP_PAGES: u64 = 16_384;
 
 /// How the pool is used, which decides the liveness policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +55,23 @@ pub enum EngineError {
     Connect(#[source] DbErr),
 }
 
+// Repairs can align a legacy table while a reader stays online.
+pub(crate) const LEGACY_RECHECK: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy)]
+enum TimeIdAlignment {
+    Timestamps,
+    Legacy(Instant),
+}
+
 pub struct DatabaseEngine {
     conn: DatabaseConnection,
     backend: DatabaseBackend,
+    /// Explicit opt-in only. A reopened file can retain WAL without our cache settings.
+    pub(super) sqlite_wal: bool,
+    /// The `-wal` file of an opt-in WAL database, `None` for one in memory.
+    wal_file: Option<PathBuf>,
+    wal_limit: u64,
     /// Set on cluster readers: the database may be a streaming replica, so
     /// lazy migrations must never issue DDL/DML through this engine.
     read_only: bool,
@@ -51,7 +79,7 @@ pub struct DatabaseEngine {
     write_timeout: Option<Duration>,
     /// Per event: whether every `event_<id>_time_id` row has
     /// `time_id == timestamp` (see `time_id_alignment`).
-    time_id_alignment: Mutex<HashMap<i64, bool>>,
+    time_id_alignment: Mutex<HashMap<i64, TimeIdAlignment>>,
 }
 
 impl DatabaseEngine {
@@ -65,13 +93,30 @@ impl DatabaseEngine {
         let conn = Database::connect(opts)
             .await
             .map_err(EngineError::Connect)?;
+        #[cfg(feature = "write-timing")]
+        let conn = if backend == DatabaseBackend::Sqlite {
+            let mut conn = conn;
+            conn.set_metric_callback(|info| super::write_timing::statement(info.elapsed));
+            conn
+        } else {
+            conn
+        };
         let write_timeout = match role {
             EngineRole::Writer => writer_timeout(&cfg.write_timeout),
             EngineRole::Serving => None,
         };
+        let sqlite_wal = backend == DatabaseBackend::Sqlite && cfg.sqlite_wal;
+        let wal_file = if sqlite_wal {
+            wal_file(&conn).await.map_err(EngineError::Connect)?
+        } else {
+            None
+        };
         Ok(Self {
             conn,
             backend,
+            sqlite_wal,
+            wal_file,
+            wal_limit: WAL_CHECKPOINT_BYTES,
             read_only: false,
             write_timeout,
             time_id_alignment: Mutex::new(HashMap::new()),
@@ -93,30 +138,45 @@ impl DatabaseEngine {
         self.write_timeout
     }
 
+    /// The caller sets the matching `journal_size_limit` on every connection.
+    #[cfg(test)]
+    pub(crate) fn with_wal_limit(mut self, bytes: u64) -> Self {
+        self.wal_limit = bytes;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_write_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.write_timeout = timeout;
         self
     }
 
-    /// Cached answer to "does every `event_<id>_time_id` row satisfy
-    /// `time_id == timestamp`?" — `None` until the writer probes the table.
-    /// Only this process writes the table once it is tracking, so the
-    /// answer cannot change underneath a running writer (a legacy table
-    /// stays legacy until `repair-time-ids` runs, and that is a restart).
+    /// Readers and writers of this database share a verdict per event.
     pub fn time_id_alignment(&self, event_id: i64) -> Option<bool> {
-        self.time_id_alignment
+        let alignment = self
+            .time_id_alignment
             .lock()
-            .expect("time_id alignment cache poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&event_id)
-            .copied()
+            .copied()?;
+        match alignment {
+            TimeIdAlignment::Timestamps => Some(true),
+            TimeIdAlignment::Legacy(checked) => {
+                (checked.elapsed() < LEGACY_RECHECK).then_some(false)
+            }
+        }
     }
 
     pub fn set_time_id_alignment(&self, event_id: i64, aligned: bool) {
+        let alignment = if aligned {
+            TimeIdAlignment::Timestamps
+        } else {
+            TimeIdAlignment::Legacy(Instant::now())
+        };
         self.time_id_alignment
             .lock()
-            .expect("time_id alignment cache poisoned")
-            .insert(event_id, aligned);
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(event_id, alignment);
     }
 
     pub fn conn(&self) -> &DatabaseConnection {
@@ -132,10 +192,53 @@ impl DatabaseEngine {
         Self {
             conn,
             backend,
+            sqlite_wal: false,
+            wal_file: None,
+            wal_limit: WAL_CHECKPOINT_BYTES,
             read_only: false,
             write_timeout: None,
             time_id_alignment: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Passive checkpoint of an opt-in SQLite WAL that outgrew
+    /// [`WAL_CHECKPOINT_BYTES`]. Call it after a commit's updates are out:
+    /// the checkpoint rewrites and syncs the main file, and neither readers
+    /// nor later writers wait for it. `None` when nothing was due. While a
+    /// reader pins the WAL it stays due and every call moves what it can.
+    pub async fn checkpoint_wal_if_due(&self) -> Result<Option<WalCheckpoint>, DbErr> {
+        let Some(wal) = &self.wal_file else {
+            return Ok(None);
+        };
+        // No file yet: nothing was written since the last connection closed.
+        let due = tokio::fs::metadata(wal)
+            .await
+            .is_ok_and(|file| file.len() > self.wal_limit);
+        if !due {
+            return Ok(None);
+        }
+        let Some(row) = self
+            .conn
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "PRAGMA wal_checkpoint(PASSIVE)",
+            ))
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Both are -1 when another connection is checkpointing or the file
+        // left WAL mode; the WAL stays due.
+        let (Ok(frames), Ok(checkpointed)) = (
+            u64::try_from(row.try_get_by_index::<i64>(1)?),
+            u64::try_from(row.try_get_by_index::<i64>(2)?),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(WalCheckpoint {
+            frames,
+            checkpointed,
+        }))
     }
 
     pub async fn ping(&self) -> Result<(), DbErr> {
@@ -145,6 +248,42 @@ impl DatabaseEngine {
     pub async fn close(self) -> Result<(), DbErr> {
         self.conn.close().await
     }
+}
+
+/// What one explicit passive checkpoint found and moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalCheckpoint {
+    /// Frames in the WAL, including ones an earlier checkpoint already moved.
+    pub frames: u64,
+    pub checkpointed: u64,
+}
+
+impl WalCheckpoint {
+    /// Everything is in the main file; the next writer restarts the WAL.
+    pub fn complete(&self) -> bool {
+        self.checkpointed == self.frames
+    }
+}
+
+/// SQLite reports the main database's absolute path, whatever form the DSN took.
+async fn wal_file(conn: &DatabaseConnection) -> Result<Option<PathBuf>, DbErr> {
+    let databases = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA database_list",
+        ))
+        .await?;
+    for database in databases {
+        if database.try_get_by_index::<String>(1)? == "main" {
+            let mut file = database.try_get_by_index::<String>(2)?;
+            if file.is_empty() {
+                return Ok(None);
+            }
+            file.push_str("-wal");
+            return Ok(Some(PathBuf::from(file)));
+        }
+    }
+    Ok(None)
 }
 
 fn connect_options(cfg: &DbConfig, role: EngineRole) -> ConnectOptions {
@@ -174,7 +313,31 @@ fn connect_options(cfg: &DbConfig, role: EngineRole) -> ConnectOptions {
         .unwrap_or(DEFAULT_STATEMENT_CACHE_CAPACITY) as usize;
     opts.map_sqlx_postgres_opts(move |o| o.statement_cache_capacity(cache));
     opts.map_sqlx_mysql_opts(move |o| o.statement_cache_capacity(cache));
-    opts.map_sqlx_sqlite_opts(move |o| o.statement_cache_capacity(cache));
+    let sqlite_wal = cfg.sqlite_wal;
+    #[cfg(feature = "write-timing")]
+    opts.map_sqlx_sqlite_pool_opts(|pool| {
+        pool.before_acquire(|_, _| {
+            super::write_timing::acquired();
+            Box::pin(async { Ok(true) })
+        })
+    });
+    opts.map_sqlx_sqlite_opts(move |o| {
+        use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+        let o = o.statement_cache_capacity(cache);
+        if sqlite_wal {
+            // A ranking batch dirties hundreds of index pages. Every commit
+            // still syncs; checkpoints run from `checkpoint_wal_if_due`, and
+            // the page threshold only catches what that never sees.
+            o.journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Full)
+                .pragma("wal_autocheckpoint", WAL_BACKSTOP_PAGES.to_string())
+                .pragma("journal_size_limit", WAL_CHECKPOINT_BYTES.to_string())
+                // Keep a typical 2,000-row flush's dirty pages until commit.
+                .pragma("cache_size", "-4096")
+        } else {
+            o
+        }
+    });
     opts
 }
 
@@ -300,6 +463,85 @@ mod tests {
             Some(Some(Duration::from_secs(1800)))
         );
         assert_eq!(opts.get_max_connections(), Some(6));
+    }
+
+    #[tokio::test]
+    async fn sqlite_wal_is_opt_in_keeps_full_sync_and_survives_reopen() {
+        use sea_orm::{ConnectionTrait, Statement};
+        let path = std::env::temp_dir().join(format!("het-{}.sqlite", rand::random::<u64>()));
+        std::fs::File::create_new(&path).unwrap();
+        for (enabled, expected) in [(false, "delete"), (true, "wal"), (false, "wal")] {
+            let cfg = DbConfig {
+                dialect: "sqlite".into(),
+                dsn: format!("sqlite://{}", path.display()),
+                sqlite_wal: enabled,
+                max_open_conns: 1,
+                ..Default::default()
+            };
+            let engine = DatabaseEngine::connect(&cfg, EngineRole::Serving)
+                .await
+                .unwrap();
+            assert_eq!(engine.sqlite_wal, enabled);
+            let row = engine
+                .conn()
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "SELECT journal_mode, synchronous FROM pragma_journal_mode, pragma_synchronous",
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.try_get::<String>("", "journal_mode").unwrap(), expected);
+            let pages = engine
+                .conn()
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "PRAGMA wal_autocheckpoint",
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get_by_index::<i64>(0)
+                .unwrap();
+            assert_eq!(pages, if enabled { 16_384 } else { 1000 });
+            let limit = engine
+                .conn()
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "PRAGMA journal_size_limit",
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get_by_index::<i64>(0)
+                .unwrap();
+            assert_eq!(limit, if enabled { 16_875_552 } else { -1 });
+            assert_eq!(
+                engine.wal_file,
+                enabled.then(|| {
+                    let mut wal = path.canonicalize().unwrap().into_os_string();
+                    wal.push("-wal");
+                    wal.into()
+                })
+            );
+            if enabled {
+                assert_eq!(row.try_get::<i64>("", "synchronous").unwrap(), 2);
+            }
+            let cache = engine
+                .conn()
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "PRAGMA cache_size",
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get_by_index::<i64>(0)
+                .unwrap();
+            assert_eq!(cache, if enabled { -4096 } else { -2000 });
+            engine.close().await.unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

@@ -187,7 +187,7 @@ Server side of **B**, the overview split into cacheable parts, and the WS proxy 
 
 ### HTTP caching on `/api/v2/web/...` (`src/api/http_cache.rs`)
 
-One middleware (`web_cache_headers`) on the public router, outside `CompressionLayer` and inside the access log (so a `304` is logged as `304`):
+On the public router, `web_cache_headers` runs outside `CompressionLayer` and inside the access log. The table covers GET requests. HEAD uses the same cache policy and omits the body and ETag. Cloud responses carry `private, no-store` from the token middleware, including when anonymous access is configured.
 
 | Case | `Cache-Control` | `ETag` |
 | --- | --- | --- |
@@ -199,7 +199,7 @@ One middleware (`web_cache_headers`) on the public router, outside `CompressionL
 - **ETag:** strong, `"<first 128 bits of SHA-256 of the bytes sent>"`. It is computed after compression, so identity, gzip and br each get their own tag, and `Vary: accept-encoding` is always set. `Content-Length` is set on the buffered body.
 - **`If-None-Match`:** weak comparison (`W/` prefix and `*` accepted, lists allowed). A hit answers `304` with `ETag`, `Cache-Control` and `Vary`, and no body.
 - **Which version was served:** the API cache now tags `CachedJson` with the epoch its bytes belong to. The tag is set only when the bytes came from the epoch-keyed cache (L1/L2 hit) or were accepted into it (the write script checks the epoch is unchanged and not dirty), and it is cleared for dirty bypasses, rejected writes, Redis errors and oversize values. `EncodedJson` carries it as a `ServedEpoch` response extension. So "immutable" means "the bytes are the ones stored for epoch `v`", not just "`v` equals the current epoch" — a stale L1 control can't label older bytes with a newer `v`, and a `v` that differs from what was served always falls back to the short lifetime.
-- Only the live overviews and overview parts (`top100`, `borders`, `growth` without `at`; not the wall-clock `overview`) report a version today, and only on the precompressed path, which is what browsers get (`Accept-Encoding` includes gzip). Everything else gets the short lifetime even with `v`.
+- Only the live overview parts (`top100`, `borders`, `growth` without `at`) report a version, and only on the precompressed path. Identity responses and the wall-clock `overview` keep the short lifetime even with `v`.
 - `v` is ignored by the handlers, so it never reaches the server-side cache key. The key already contains the epoch.
 - WS request frames go through `web_v2_routes` without this layer and are unchanged.
 
@@ -255,7 +255,7 @@ Recorded from `Team-Haruki/Haruki-Toolbox-Backend` (`external/oathkeeper/*.yml`,
    - Public web rule (`noop`): `total|world-bloom/{c}` × `overview`, `replay/overview`, `details/rank/*`, `details/user/*`, `users/search`. **`check-room` has no public rule**, so it is reachable only through WS request frames. **The new `top100|borders|growth|status` endpoints have no rule yet**: until the regex gains them, Oathkeeper answers `404 Requested url does not match any rules` (WS request frames still reach them).
    - Rules match the path, so `?v=` and `_t` pass through.
 4. **CORS** is Oathkeeper's (`serve.proxy.cors`, origin from `FRONTEND_PUBLIC_URL`, credentials allowed). `exposed_headers` is only `Content-Type`, and `allowed_headers` doesn't include `If-None-Match`. That is fine as long as the frontend lets the browser HTTP cache do the revalidation: the browser adds `If-None-Match` itself, turns a `304` into a `200` from cache, and JS never needs to read `ETag`. Only if the frontend sets `If-None-Match` by hand (which forces a preflight) or reads `ETag` must those be added to `allowed_headers` / `exposed_headers`.
-5. **304 / ETag through the proxies:** Oathkeeper is a Go `httputil.ReverseProxy` and passes `ETag`, `Cache-Control` and `304` through unchanged. If the TLS edge is Caddy, `encode` skips responses that already carry `Content-Encoding`. The tracker compresses anything over 1 KiB for gzip/br clients, so the edge shouldn't re-encode (and so shouldn't rewrite the `ETag`). Verify once on the live edge with `curl -sI -H 'Accept-Encoding: gzip' …overview` and then again with `If-None-Match`.
+5. **304 / ETag through the proxies:** Oathkeeper is a Go `httputil.ReverseProxy` and passes `ETag`, `Cache-Control` and `304` through unchanged. If the TLS edge is Caddy, `encode` skips responses that already carry `Content-Encoding`. The tracker compresses anything over 1 KiB for gzip/br clients, so the edge shouldn't re-encode (and so shouldn't rewrite the `ETag`). Verify once on the live edge with `curl -sS -D - -o /dev/null -H 'Accept-Encoding: gzip' …overview` and then again with `If-None-Match`.
 6. There is no shared cache on this path (the Toolbox CDN host isn't used for the tracker). `public` lets one be added later, and the browser cache benefits immediately.
 
 ## Rollout

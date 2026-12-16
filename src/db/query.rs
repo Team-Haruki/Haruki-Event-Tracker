@@ -1,12 +1,14 @@
+mod alignment;
 pub mod batch;
-pub(crate) mod edge;
+pub(super) mod edge;
 pub mod growth;
 pub mod heartbeat;
-pub(crate) mod keys;
+mod keys;
 pub mod lines;
+mod projection;
 pub mod ranking;
 pub mod score_samples;
-pub(crate) mod trace;
+mod trace;
 pub mod user;
 pub mod web;
 pub mod world_bloom;

@@ -11,39 +11,26 @@
 //! intentionally not ported.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use chrono::Utc;
 use thiserror::Error;
 
-use crate::db::engine::DatabaseEngine;
-use crate::db::privacy::ensure_user_table_extensions;
+use super::deps::TrackerDeps;
 use crate::db::query::batch::{
-    FlushBatch, SampleRow, UserDimRow, UserMemo, WorldBloomSampleRow, batch_upsert_event_users,
-    flush_batch,
+    EventWriteState, FlushBatch, SampleRow, UserDimRow, WorldBloomSampleRow,
 };
-use crate::db::query::heartbeat::{fetch_latest_heartbeat, write_heartbeat};
-use crate::db::schema::create_event_tables;
 use crate::model::enums::{SekaiEventType, SekaiServerRegion};
 use crate::model::event::WorldBloomChapterStatus;
 use crate::model::sekai::{PlayerRankingSchema, Top100RankingResponse};
 use crate::model::tracker::{
     HandledRankingData, PlayerEventRankingRecordSchema, PlayerState,
-    PlayerWorldBloomRankingRecordSchema, RankState, WorldBloomKey,
+    PlayerWorldBloomRankingRecordSchema, RankState,
 };
-use crate::privacy::UidAnonymizer;
-use crate::sekai_api::client::HarukiSekaiAPIClient;
 use crate::sekai_api::error::SekaiApiError;
-use crate::tracker::cache::{check_cache, store_cache};
 use crate::tracker::diff::{
     build_event_records, build_world_bloom_rows, diff_rank_based, extract_world_bloom_rankings,
     merge_rankings,
 };
-use crate::tracker::invalidation::CacheInvalidation;
 use crate::tracker::pending::{FlushChunk, PendingBuffer};
-use crate::tracker::state::{
-    check_event_ended_flag, load_rank_state, save_rank_state, set_event_ended_flag,
-};
 
 /// A failing border endpoint (e.g. upstream 404 right after an event
 /// opens) is retried no more often than this, even when
@@ -78,8 +65,11 @@ pub struct TrackerTuning {
     /// memory (keeping their per-sample timestamps, so trace resolution is
     /// unaffected) and land in one batch per window. `0` writes every tick.
     pub flush_interval_secs: u64,
-    /// Flush early once this many rows are pending (memory bound).
+    /// Flush early once this many rows are pending.
     pub flush_max_rows: usize,
+    /// Backpressure threshold for pending samples during a write outage.
+    /// `usize::MAX` (a configured `0`) never applies it.
+    pub pending_max_bytes: usize,
     /// Flush immediately when a change touches rank <= this value, keeping
     /// the top of the leaderboard second-fresh during sprints. `0` disables.
     pub flush_hot_ranks: u64,
@@ -93,6 +83,7 @@ impl Default for TrackerTuning {
             border_fetch_interval_secs: 0,
             flush_interval_secs: 0,
             flush_max_rows: 2000,
+            pending_max_bytes: 64 * 1024 * 1024,
             flush_hot_ranks: 0,
         }
     }
@@ -105,16 +96,15 @@ pub struct EventTrackerBase {
     is_event_ended: bool,
     world_bloom_statuses: HashMap<i64, WorldBloomChapterStatus>,
     is_world_bloom_chapter_ended: HashMap<i64, bool>,
-    db: Arc<DatabaseEngine>,
-    redis: redis::aio::ConnectionManager,
-    invalidation: CacheInvalidation,
-    api: HarukiSekaiAPIClient,
-    anonymizer: UidAnonymizer,
+    deps: TrackerDeps,
     tuning: TrackerTuning,
     last_post_end_user_refresh_at: Option<i64>,
     /// API-cache epoch returned by the latest `finish_cache_update`; the
-    /// daemon's realtime push carries it as `version`.
+    /// realtime push carries it as `version`.
     cache_version: Option<i64>,
+    /// Coalesce local pushes across a drain. A later chunk or profile failure
+    /// must not suppress the notification for an already committed chunk.
+    notify_pending: bool,
     /// `(written_at, status)` of the last heartbeat-equivalent row, used to
     /// throttle status-only heartbeats at second-level cadence.
     last_heartbeat: Option<(i64, i16)>,
@@ -145,32 +135,18 @@ pub struct EventTrackerBase {
     pending_hot: bool,
     prev_rank_state: HashMap<i64, RankState>,
     /// Sample-time World Bloom baseline keyed by `(character_id, uid)`.
-    /// The flushed baseline (`prev_world_bloom_state`) is keyed by DB
-    /// `user_id_key` and only advances inside the batch insert, so it can't
-    /// dedupe rows that are still pending in memory — this map can.
+    /// Covers samples still waiting in the pending buffer.
     wl_sample_state: HashMap<(i64, i64), PlayerState>,
-    prev_world_bloom_state: HashMap<WorldBloomKey, PlayerState>,
-    /// What this writer knows the users table to hold (`uid -> key` and
-    /// dimension values), fed by every committed flush. Lets the World
-    /// Bloom pre-diff drop unchanged rows before their profiles are
-    /// deep-cloned and serialized, and lets a flush skip the users
-    /// read-back and upsert for users whose profile did not change; misses
-    /// just mean the user is treated as changed.
-    user_memo: UserMemo,
+    write_state: EventWriteState,
 }
 
 impl EventTrackerBase {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(crate) fn with_deps(
         server: SekaiServerRegion,
         event_id: i64,
         event_type: SekaiEventType,
         is_event_ended: bool,
-        db: Arc<DatabaseEngine>,
-        redis: redis::aio::ConnectionManager,
-        invalidation: CacheInvalidation,
-        api: HarukiSekaiAPIClient,
-        anonymizer: UidAnonymizer,
+        deps: TrackerDeps,
         tuning: TrackerTuning,
         world_bloom_statuses: HashMap<i64, WorldBloomChapterStatus>,
     ) -> Self {
@@ -187,14 +163,11 @@ impl EventTrackerBase {
             is_event_ended,
             world_bloom_statuses,
             is_world_bloom_chapter_ended,
-            db,
-            redis,
-            invalidation,
-            api,
-            anonymizer,
+            deps,
             tuning,
             last_post_end_user_refresh_at: None,
             cache_version: None,
+            notify_pending: false,
             last_heartbeat: None,
             last_record_time: None,
             last_border_fetch_at: None,
@@ -208,8 +181,7 @@ impl EventTrackerBase {
             pending_hot: false,
             wl_sample_state: HashMap::new(),
             prev_rank_state: HashMap::new(),
-            prev_world_bloom_state: HashMap::new(),
-            user_memo: UserMemo::default(),
+            write_state: EventWriteState::new(event_id),
         }
     }
 
@@ -263,13 +235,23 @@ impl EventTrackerBase {
     pub async fn init(&mut self) -> Result<(), TrackerError> {
         tracing::info!("initializing tracker");
 
-        if check_event_ended_flag(&mut self.redis, self.server, self.event_id).await? {
+        if self
+            .deps
+            .checkpoints
+            .ended(self.server, self.event_id)
+            .await?
+        {
             tracing::info!("event ended flag found in Redis, skipping initialization");
             self.is_event_ended = true;
             return Ok(());
         }
 
-        match load_rank_state(&mut self.redis, self.server, self.event_id).await {
+        match self
+            .deps
+            .checkpoints
+            .load_ranks(self.server, self.event_id)
+            .await
+        {
             Ok(state) => {
                 tracing::info!(n = state.len(), "loaded rank state from Redis");
                 self.prev_rank_state = state;
@@ -279,20 +261,16 @@ impl EventTrackerBase {
             }
         }
 
-        create_event_tables(
-            &self.db,
-            self.server,
-            self.event_id,
-            self.event_type == SekaiEventType::WorldBloom,
-        )
-        .await?;
-        ensure_user_table_extensions(&self.db, self.server, self.event_id, &self.anonymizer)
+        self.last_record_time = self
+            .deps
+            .writer
+            .prepare(
+                self.server,
+                self.event_id,
+                self.event_type == SekaiEventType::WorldBloom,
+                &self.deps.anonymizer,
+            )
             .await?;
-        // A restart within the same second must not reuse the last sample's
-        // timestamp (see `claim_record_time`).
-        if let Some((latest, _)) = fetch_latest_heartbeat(&self.db, self.event_id).await? {
-            self.last_record_time = Some(latest);
-        }
         tracing::info!("tracker initialized");
         Ok(())
     }
@@ -303,8 +281,11 @@ impl EventTrackerBase {
     pub async fn set_event_ended(&mut self, ended: bool) {
         self.is_event_ended = ended;
         if ended
-            && let Err(err) =
-                set_event_ended_flag(&mut self.redis, self.server, self.event_id).await
+            && let Err(err) = self
+                .deps
+                .checkpoints
+                .mark_ended(self.server, self.event_id)
+                .await
         {
             tracing::warn!(%err, "failed to write ended flag");
         }
@@ -317,12 +298,18 @@ impl EventTrackerBase {
     /// profiles). Returns whether any ranking rows changed.
     #[tracing::instrument(skip(self), fields(server = %self.server, event_id = self.event_id))]
     pub async fn refresh_after_end(&mut self) -> Result<bool, TrackerError> {
-        let now = Utc::now().timestamp();
+        let now = self.deps.now();
         if !self.should_refresh_user_profiles_after_end(now) {
             tracing::debug!("post-end refresh interval not reached");
             return Ok(false);
         }
 
+        let result = self.refresh_profiles_and_rankings(now).await;
+        self.notify_then_upkeep().await;
+        result
+    }
+
+    async fn refresh_profiles_and_rankings(&mut self, now: i64) -> Result<bool, TrackerError> {
         tracing::info!("running post-end low-frequency refresh");
         let data = self.handle_ranking_data().await?;
         // Post-end runs hourly: no reason to coalesce, flush immediately.
@@ -338,15 +325,16 @@ impl EventTrackerBase {
 
         self.begin_cache_update(true).await;
 
-        if let Err(err) = batch_upsert_event_users(
-            &self.db,
-            self.server,
-            self.event_id,
-            &self.anonymizer,
-            &records,
-            &mut self.user_memo,
-        )
-        .await
+        if let Err(err) = self
+            .deps
+            .writer
+            .refresh_profiles(
+                self.server,
+                &self.deps.anonymizer,
+                &records,
+                &mut self.write_state,
+            )
+            .await
         {
             self.abort_cache_update("failed to clear API cache dirty after user refresh error")
                 .await;
@@ -355,6 +343,8 @@ impl EventTrackerBase {
 
         self.finish_cache_update(None, "failed to bump API cache epoch after user refresh")
             .await;
+        // The epoch moved, so clients must hear of it as cluster readers do.
+        self.notify_pending = true;
         self.last_post_end_user_refresh_at = Some(now);
         Ok(changed)
     }
@@ -381,7 +371,10 @@ impl EventTrackerBase {
         ) {
             return Ok(());
         }
-        write_heartbeat(&self.db, self.event_id, now, status).await?;
+        self.deps
+            .writer
+            .heartbeat(self.event_id, now, status)
+            .await?;
         self.last_heartbeat = Some((now, status));
         Ok(())
     }
@@ -408,7 +401,7 @@ impl EventTrackerBase {
             return Ok(false);
         }
 
-        let now = Utc::now().timestamp();
+        let now = self.deps.now();
 
         let data = match self.handle_ranking_data().await {
             Ok(d) => d,
@@ -419,12 +412,15 @@ impl EventTrackerBase {
             }
         };
 
-        self.persist_ranking_data(&data, only_world_bloom, force_flush, true, now)
-            .await
+        let result = self
+            .persist_ranking_data(&data, only_world_bloom, force_flush, true, now)
+            .await;
+        self.notify_then_upkeep().await;
+        result
     }
 
     /// Diff an already-fetched payload into the pending buffer, then flush
-    /// when due. Returns whether a flush wrote rows (the daemon's realtime
+    /// when due. Returns whether a flush wrote rows (the realtime
     /// notify fires on that — clients re-query the DB, which only changes
     /// on flush). `write_idle_heartbeat` controls the freshness row on
     /// quiet ticks: live tracking wants it, the post-end refresh must not
@@ -438,18 +434,26 @@ impl EventTrackerBase {
         now: i64,
     ) -> Result<bool, TrackerError> {
         tracing::debug!("recording ranking data");
+        let mut flushed = false;
+        if self.pending_at_capacity() {
+            tracing::warn!(
+                pending_bytes = self.pending.estimated_bytes(),
+                "retrying buffered writes before accepting another sample"
+            );
+            flushed = self.flush_pending(false, now).await?;
+        }
         self.accumulate_sample(data, only_world_bloom);
 
         if !self.has_pending_rows() {
             if write_idle_heartbeat {
                 self.write_status_heartbeat(now, 0).await?;
             }
-            return Ok(false);
+            return Ok(flushed);
         }
         if !self.should_flush(now, force_flush) {
-            return Ok(false);
+            return Ok(flushed);
         }
-        let flushed = self.flush_pending(write_idle_heartbeat, now).await?;
+        flushed |= self.flush_pending(write_idle_heartbeat, now).await?;
         tracing::debug!("finished recording ranking data");
         Ok(flushed)
     }
@@ -523,9 +527,9 @@ impl EventTrackerBase {
                 return None;
             }
         };
-        let info = UserDimRow::from_record(self.server, self.event_id, &self.anonymizer, r);
+        let info = UserDimRow::from_record(self.server, self.event_id, &self.deps.anonymizer, r);
         self.pending
-            .offer_profile(row.uid, row.timestamp, info, &self.user_memo);
+            .offer_profile(row.uid, row.timestamp, info, self.write_state.memo());
         Some(row)
     }
 
@@ -533,11 +537,15 @@ impl EventTrackerBase {
         !self.pending.is_empty()
     }
 
+    fn pending_at_capacity(&self) -> bool {
+        self.has_pending_rows() && self.pending.estimated_bytes() >= self.tuning.pending_max_bytes
+    }
+
     fn should_flush(&self, now: i64, force: bool) -> bool {
         if force || self.tuning.flush_interval_secs == 0 || self.pending_hot {
             return true;
         }
-        if self.pending.rows() >= self.tuning.flush_max_rows {
+        if self.pending.rows() >= self.tuning.flush_max_rows || self.pending_at_capacity() {
             return true;
         }
         should_refresh_after_end(self.pending_since, now, self.tuning.flush_interval_secs)
@@ -567,16 +575,26 @@ impl EventTrackerBase {
                 "flushed a backlog chunk; draining the rest"
             );
         }
+        if self.pending.estimated_bytes() >= self.tuning.pending_max_bytes {
+            self.pending = PendingBuffer::default();
+        }
 
         let changed_ranks = std::mem::take(&mut self.pending_changed_ranks);
         if !changed_ranks.is_empty()
-            && let Err(err) =
-                save_rank_state(&mut self.redis, self.server, self.event_id, &changed_ranks).await
+            && let Err(err) = self
+                .deps
+                .checkpoints
+                .save_ranks(self.server, self.event_id, &changed_ranks)
+                .await
         {
             tracing::warn!(%err, "failed to save rank_state to Redis");
         }
         if let Some((cache_key, border_hash)) = self.pending_border_cache.take()
-            && let Err(err) = store_cache(&mut self.redis, &cache_key, &border_hash).await
+            && let Err(err) = self
+                .deps
+                .checkpoints
+                .save_border(&cache_key, &border_hash)
+                .await
         {
             tracing::warn!(%err, "failed to store border cache hash");
         }
@@ -595,18 +613,18 @@ impl EventTrackerBase {
         let chunk: FlushChunk = self.pending.take_chunk(self.tuning.flush_max_rows);
         let will_write = !chunk.is_empty();
         self.begin_cache_update(will_write).await;
-        let outcome = match flush_batch(
-            &self.db,
-            self.event_id,
-            FlushBatch {
-                main: &chunk.main,
-                world_bloom: &chunk.world_bloom,
-                profiles: self.pending.profiles(),
-            },
-            &mut self.prev_world_bloom_state,
-            &mut self.user_memo,
-        )
-        .await
+        let outcome = match self
+            .deps
+            .writer
+            .flush(
+                FlushBatch {
+                    main: &chunk.main,
+                    world_bloom: &chunk.world_bloom,
+                    profiles: self.pending.profiles(),
+                },
+                &mut self.write_state,
+            )
+            .await
         {
             Ok(outcome) => outcome,
             Err(err) => {
@@ -616,7 +634,7 @@ impl EventTrackerBase {
                 return Err(err.into());
             }
         };
-        self.pending.forget_flushed(&chunk, &self.user_memo);
+        self.pending.forget_flushed(&chunk, self.write_state.memo());
         let batch_called = outcome.wrote_rows();
         if will_write && !batch_called {
             self.abort_cache_update("failed to clear API cache dirty after no-op flush")
@@ -632,17 +650,27 @@ impl EventTrackerBase {
     /// the buffered rows; errors are logged, not surfaced — shutdown
     /// proceeds either way.
     pub async fn flush_on_shutdown(&mut self) {
+        if let Err(err) = self.drain_on_shutdown().await {
+            tracing::error!(%err,"shutdown flush failed after retry");
+        }
+    }
+
+    pub(super) async fn drain_on_shutdown(&mut self) -> Result<(), TrackerError> {
+        if let Err(err) = self.flush_buffered_samples().await {
+            // Failed chunks are restored to the buffer. No later tick can retry them now.
+            tracing::warn!(%err,"retrying buffered samples before shutdown");
+            self.flush_buffered_samples().await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn flush_buffered_samples(&mut self) -> Result<bool, TrackerError> {
         if !self.has_pending_rows() {
-            return;
+            return Ok(false);
         }
-        tracing::info!(
-            pending_main = self.pending.main_len(),
-            pending_world_bloom = self.pending.world_bloom_len(),
-            "flushing pending rows before shutdown"
-        );
-        if let Err(err) = self.flush_pending(false, Utc::now().timestamp()).await {
-            tracing::error!(%err, "shutdown flush failed; buffered rows lost");
-        }
+        let result = self.flush_pending(false, self.deps.now()).await;
+        self.notify_then_upkeep().await;
+        result
     }
 
     fn build_main_records(
@@ -676,14 +704,8 @@ impl EventTrackerBase {
                 {
                     return true;
                 }
-                let Some(user_id_key) = self.user_memo.user_id_key(uid) else {
-                    return false;
-                };
-                self.prev_world_bloom_state
-                    .get(&WorldBloomKey {
-                        user_id_key,
-                        character_id,
-                    })
+                self.write_state
+                    .chapter(uid, character_id)
                     .is_some_and(|state| state.score == score && state.rank == rank)
             },
         )
@@ -691,7 +713,7 @@ impl EventTrackerBase {
 
     async fn begin_cache_update(&mut self, will_write: bool) {
         if will_write {
-            self.invalidation.begin(self.server, self.event_id).await;
+            self.deps.updates.begin(self.server, self.event_id).await;
         }
     }
 
@@ -705,6 +727,7 @@ impl EventTrackerBase {
         if batch_called {
             self.finish_cache_update(lsn, "failed to bump API cache epoch")
                 .await;
+            self.notify_pending = true;
             // The batch itself created a status-0 `time_id` row, so this
             // tick counts as a heartbeat for throttling purposes.
             self.last_heartbeat = Some((now, 0));
@@ -715,7 +738,8 @@ impl EventTrackerBase {
     }
 
     async fn abort_cache_update(&mut self, message: &'static str) {
-        self.invalidation
+        self.deps
+            .updates
             .abort(self.server, self.event_id, message)
             .await;
     }
@@ -723,11 +747,29 @@ impl EventTrackerBase {
     /// `lsn`: the WAL position the flush read after its commit, when it
     /// had one (PostgreSQL); otherwise the cluster path reads it now.
     async fn finish_cache_update(&mut self, lsn: Option<String>, message: &'static str) {
-        let db = self.db.clone();
         self.cache_version = self
-            .invalidation
-            .finish(self.server, self.event_id, &db, lsn, message)
+            .deps
+            .updates
+            .finish(self.server, self.event_id, lsn, self.deps.now(), message)
             .await;
+    }
+
+    /// Ends a ranking operation: the push goes out before any upkeep.
+    async fn notify_then_upkeep(&mut self) {
+        self.notify_if_committed();
+        self.deps.writer.upkeep().await;
+    }
+
+    fn notify_if_committed(&mut self) {
+        if !std::mem::take(&mut self.notify_pending) {
+            return;
+        }
+        self.deps.updates.notify(
+            self.server,
+            self.event_id,
+            self.deps.now(),
+            self.cache_version,
+        );
     }
 
     /// The post-bump API-cache epoch of the last committed write.
@@ -736,7 +778,7 @@ impl EventTrackerBase {
     }
 
     async fn handle_ranking_data(&mut self) -> Result<HandledRankingData, TrackerError> {
-        let now = Utc::now().timestamp();
+        let now = self.deps.now();
         if self.border_retry_after.is_some_and(|at| now < at)
             || !should_refresh_after_end(
                 self.last_border_fetch_at,
@@ -751,8 +793,8 @@ impl EventTrackerBase {
         // alone and push the next border attempt out by the backoff. A
         // top-100 failure still fails the tick (heartbeat status=1).
         let (top100, border) = tokio::join!(
-            self.api.get_top100(self.server, self.event_id),
-            self.api.get_border(self.server, self.event_id)
+            self.deps.source.top100(self.server, self.event_id),
+            self.deps.source.border(self.server, self.event_id)
         );
         let top100 = top100?;
         let (border_hash, border) = match border {
@@ -762,7 +804,7 @@ impl EventTrackerBase {
                 border
             }
             Err(err) => {
-                self.note_border_failure(Utc::now().timestamp(), &err);
+                self.note_border_failure(self.deps.now(), &err);
                 return Ok(self.top100_only_data(top100));
             }
         };
@@ -787,7 +829,12 @@ impl EventTrackerBase {
             Some(prev) => prev == border_hash,
             // Fresh process: fall back to Redis once to resume across
             // restarts, then mirror the answer locally.
-            None => match check_cache(&mut self.redis, &cache_key, &border_hash).await {
+            None => match self
+                .deps
+                .checkpoints
+                .border_matches(&cache_key, &border_hash)
+                .await
+            {
                 Ok(true) => {
                     self.last_border_hash = Some(border_hash);
                     true
@@ -821,7 +868,7 @@ impl EventTrackerBase {
     /// keep their previous state, so the diff simply produces no rows for
     /// them; `border_cache` stays `None` so the stored hash is untouched.
     async fn handle_top100_only(&mut self) -> Result<HandledRankingData, TrackerError> {
-        let top100 = self.api.get_top100(self.server, self.event_id).await?;
+        let top100 = self.deps.source.top100(self.server, self.event_id).await?;
         Ok(self.top100_only_data(top100))
     }
 
@@ -854,7 +901,7 @@ impl EventTrackerBase {
     /// rank and beside the rows that did land. Readers also rely on later
     /// flushes carrying only larger `time_id`s (`latest_rank_cut`).
     fn claim_record_time(&mut self) -> i64 {
-        let record_time = next_record_time(self.last_record_time, Utc::now().timestamp());
+        let record_time = next_record_time(self.last_record_time, self.deps.now());
         self.last_record_time = Some(record_time);
         record_time
     }
@@ -924,75 +971,43 @@ fn should_write_status_heartbeat(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use sea_orm::sea_query::{Alias, Expr, Order, Query};
     use sea_orm::{ConnectionTrait, Database, DatabaseBackend, FromQueryResult};
     use std::sync::atomic::{AtomicI64, Ordering};
 
+    use crate::db::engine::DatabaseEngine;
     use crate::db::entity::time_id;
-    use crate::db::query::batch::UserMemoEntry;
     use crate::db::query::lines::fetch_ranking_lines;
     use crate::db::table_name::{TableKind, intern};
+    use crate::sekai_api::client::HarukiSekaiAPIClient;
+    use crate::tracker::testing::{Memory, ranking};
+    use std::sync::Arc;
 
     static NEXT_EVENT_ID: AtomicI64 = AtomicI64::new(950_000);
 
-    fn ranking(rank: i64, user_id: i64, score: i64) -> PlayerRankingSchema {
-        PlayerRankingSchema {
-            is_own: None,
-            name: Some(format!("player-{user_id}")),
-            rank: Some(rank),
-            score: Some(score),
-            user_id: Some(user_id),
-            user_card: None,
-            user_profile: None,
-            user_profile_honors: Vec::new(),
-            user_cheerful_carnival: None,
-            user_honor_missions: Vec::new(),
-            user_player_frames: Vec::new(),
-        }
-    }
-
-    pub(crate) async fn tracker_fixture(event_type: SekaiEventType) -> Option<EventTrackerBase> {
-        let Ok(redis_url) = std::env::var("HARUKI_COVERAGE_REDIS_URL") else {
-            return None;
-        };
-        let redis_client = redis::Client::open(redis_url).expect("coverage Redis URL is valid");
-        let redis = redis::aio::ConnectionManager::new(redis_client)
-            .await
-            .expect("coverage Redis is reachable");
+    async fn tracker_fixture(
+        event_type: SekaiEventType,
+    ) -> (EventTrackerBase, Arc<DatabaseEngine>) {
         let sql = Database::connect("sqlite::memory:").await.unwrap();
         let db = Arc::new(DatabaseEngine::from_connection(
             sql,
             DatabaseBackend::Sqlite,
         ));
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        let event_id = millis * 1_000 + NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed) % 1_000;
-        create_event_tables(
-            &db,
+        let mut deps = Memory::fixture_deps();
+        deps.writer = db.clone();
+        let mut tracker = EventTrackerBase::with_deps(
             SekaiServerRegion::Jp,
-            event_id,
-            event_type == SekaiEventType::WorldBloom,
-        )
-        .await
-        .unwrap();
-
-        Some(EventTrackerBase::new(
-            SekaiServerRegion::Jp,
-            event_id,
+            NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
             event_type,
             false,
-            db,
-            redis.clone(),
-            CacheInvalidation::LocalRedis(redis),
-            HarukiSekaiAPIClient::new("http://127.0.0.1", "").unwrap(),
-            UidAnonymizer::disabled(),
+            deps,
             TrackerTuning::default(),
             HashMap::new(),
-        ))
+        );
+        tracker.init().await.unwrap();
+        (tracker, db)
     }
 
     #[test]
@@ -1027,9 +1042,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn builds_main_and_world_bloom_records_from_tracker_state() {
-        let Some(mut tracker) = tracker_fixture(SekaiEventType::WorldBloom).await else {
-            return;
-        };
+        let (mut tracker, _) = tracker_fixture(SekaiEventType::WorldBloom).await;
         let mut data = HandledRankingData {
             record_time: 1_700_000_000,
             rankings: vec![ranking(1, 100, 1_000)],
@@ -1045,26 +1058,11 @@ pub(crate) mod tests {
 
         let world_bloom = tracker.build_world_bloom_records(&data);
         assert_eq!(world_bloom.len(), 1);
-        tracker.user_memo.insert(
-            200,
-            UserMemoEntry {
-                user_id_key: 7,
-                name: "player-200".into(),
-                cheerful_team_id: None,
-                unique_id: None,
-                profile_hash: None,
-            },
-        );
-        tracker.prev_world_bloom_state.insert(
-            WorldBloomKey {
-                user_id_key: 7,
-                character_id: 39,
-            },
-            PlayerState {
-                score: 900,
-                rank: 2,
-            },
-        );
+        tracker
+            .persist_ranking_data(&data, true, false, false, data.record_time)
+            .await
+            .unwrap();
+        tracker.wl_sample_state.clear();
         assert!(tracker.build_world_bloom_records(&data).is_empty());
 
         data.rankings.clear();
@@ -1073,9 +1071,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn persists_main_rankings_and_invalidates_cache_epoch() {
-        let Some(mut tracker) = tracker_fixture(SekaiEventType::Marathon).await else {
-            return;
-        };
+        let (mut tracker, _) = tracker_fixture(SekaiEventType::Marathon).await;
         let data = HandledRankingData {
             record_time: 1_700_000_001,
             rankings: vec![ranking(1, 300, 2_000)],
@@ -1091,6 +1087,7 @@ pub(crate) mod tests {
         );
         assert_eq!(tracker.prev_rank_state[&1].score, 2_000);
         assert_eq!(tracker.last_border_hash, Some([7; 32]));
+        assert_eq!(tracker.cache_version(), Some(1));
 
         let unchanged = HandledRankingData {
             border_cache: None,
@@ -1106,9 +1103,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn coalesces_samples_and_flushes_on_force_or_hot_rank() {
-        let Some(mut tracker) = tracker_fixture(SekaiEventType::Marathon).await else {
-            return;
-        };
+        let (mut tracker, _) = tracker_fixture(SekaiEventType::Marathon).await;
         tracker.tuning.flush_interval_secs = 300;
         let t = 1_700_000_100;
         let sample = |ts: i64, score: i64| HandledRankingData {
@@ -1170,6 +1165,34 @@ pub(crate) mod tests {
         assert!(tracker.pending.is_empty());
     }
 
+    #[tokio::test]
+    async fn failed_flush_at_capacity_keeps_the_previous_sample() {
+        let (mut tracker, db) = tracker_fixture(SekaiEventType::Marathon).await;
+        tracker.tuning.pending_max_bytes = 1;
+        db.conn().close_by_ref().await.unwrap();
+        let sample = |timestamp, score| HandledRankingData {
+            record_time: timestamp,
+            rankings: vec![ranking(50, 300, score)],
+            world_bloom_rankings: HashMap::new(),
+            border_cache: None,
+        };
+        let time = 1_700_000_100;
+        assert!(
+            tracker
+                .persist_ranking_data(&sample(time, 1000), false, false, false, time)
+                .await
+                .is_err()
+        );
+        assert!(
+            tracker
+                .persist_ranking_data(&sample(time + 1, 2000), false, false, false, time + 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(tracker.pending.main_len(), 1);
+        assert_eq!(tracker.prev_rank_state[&50].score, 1000);
+    }
+
     static BORDER_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     async fn mock_upstream_border_down() -> (String, tokio::task::JoinHandle<()>) {
@@ -1206,24 +1229,22 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn border_failure_still_records_top100_and_backs_off() {
-        let Some(mut tracker) = tracker_fixture(SekaiEventType::Marathon).await else {
-            return;
-        };
+        let (mut tracker, db) = tracker_fixture(SekaiEventType::Marathon).await;
         // Keep this test's WARN out of the global logger another test installs.
         let _quiet = tracing::dispatcher::set_default(&tracing::Dispatch::none());
         let (base, task) = mock_upstream_border_down().await;
-        tracker.api = HarukiSekaiAPIClient::new(base, "").unwrap();
+        tracker.deps.source = Arc::new(HarukiSekaiAPIClient::new(base, "").unwrap());
 
         assert!(tracker.record_ranking_data(false, true).await.unwrap());
         let retry_after = tracker.border_retry_after.expect("border backoff armed");
-        assert!(retry_after >= Utc::now().timestamp() + 50);
+        assert_eq!(retry_after, tracker.deps.now() + 60);
         assert!(tracker.last_border_failure_warn_at.is_some());
         assert_eq!(tracker.last_border_fetch_at, None);
         assert_eq!(tracker.last_heartbeat.map(|(_, status)| status), Some(0));
 
-        let backend = tracker.db.backend();
+        let backend = db.backend();
         let count = |sql: String| {
-            let db = tracker.db.clone();
+            let db = db.clone();
             async move {
                 db.conn()
                     .query_one_raw(sea_orm::Statement::from_string(backend, sql))
@@ -1255,9 +1276,7 @@ pub(crate) mod tests {
     /// agree with the newest sample.
     #[tokio::test]
     async fn coalesced_flush_after_error_heartbeat_keeps_ids_in_timestamp_order() {
-        let Some(mut tracker) = tracker_fixture(SekaiEventType::Marathon).await else {
-            return;
-        };
+        let (mut tracker, db) = tracker_fixture(SekaiEventType::Marathon).await;
         tracker.tuning.flush_interval_secs = 300;
         let t = 1_700_000_200;
         let sample = |ts: i64, score: i64| HandledRankingData {
@@ -1305,8 +1324,8 @@ pub(crate) mod tests {
             .from(Alias::new(intern(TableKind::TimeId, tracker.event_id)))
             .order_by(time_id::Column::TimeId, Order::Asc)
             .to_owned();
-        let rows: Vec<(i64, i64)> = Row::find_by_statement(tracker.db.backend().build(&stmt))
-            .all(tracker.db.conn())
+        let rows: Vec<(i64, i64)> = Row::find_by_statement(db.backend().build(&stmt))
+            .all(db.conn())
             .await
             .unwrap()
             .into_iter()
@@ -1317,7 +1336,7 @@ pub(crate) mod tests {
             vec![(t, t), (t + 1, t + 1), (t + 2, t + 2), (t + 3, t + 3)]
         );
 
-        let lines = fetch_ranking_lines(&tracker.db, tracker.event_id, &[50], None)
+        let lines = fetch_ranking_lines(&db, tracker.event_id, &[50], None)
             .await
             .unwrap();
         assert_eq!((lines[0].timestamp, lines[0].score), (t + 3, 1_200));
@@ -1325,9 +1344,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn persists_world_bloom_rankings_and_updates_local_state() {
-        let Some(mut tracker) = tracker_fixture(SekaiEventType::WorldBloom).await else {
-            return;
-        };
+        let (mut tracker, _) = tracker_fixture(SekaiEventType::WorldBloom).await;
         let data = HandledRankingData {
             record_time: 1_700_000_002,
             rankings: Vec::new(),
@@ -1341,8 +1358,8 @@ pub(crate) mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(tracker.user_memo.len(), 1);
-        assert_eq!(tracker.prev_world_bloom_state.len(), 1);
+        assert_eq!(tracker.write_state.memo().len(), 1);
+        assert_eq!(tracker.write_state.chapter(400, 21).unwrap().score, 1_500);
         assert_eq!(tracker.wl_sample_state.len(), 1);
 
         tracker.begin_cache_update(false).await;

@@ -18,12 +18,13 @@ use redis::aio::ConnectionManager;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-use crate::api::cache::finish_event_update;
-use crate::api::realtime::{RealtimeHub, RealtimeTopic};
+use crate::auth::sensitive_header;
+use crate::cache_epoch::finish_event_update;
 use crate::cluster::{ClusterLink, StreamMessage};
 use crate::db::engine::DatabaseEngine;
 use crate::db::replication::replay_reached;
 use crate::model::enums::SekaiServerRegion;
+use crate::realtime::{RealtimeHub, RealtimeTopic};
 
 /// Silence on the socket longer than this (the writer pings every
 /// `ping_interval_secs`, 15 s by default) is treated as a dead link.
@@ -68,7 +69,14 @@ pub fn stream_url(writer_url: &str) -> Result<String, SubscriberError> {
     }
 }
 
-/// Runs until the process exits. Spawn it once per reader.
+struct DisconnectOnDrop(Arc<ClusterLink>);
+impl Drop for DisconnectOnDrop {
+    fn drop(&mut self) {
+        self.0.set_connected(false);
+    }
+}
+
+/// Cancellable at any await, including socket reads and reconnect backoff.
 pub async fn run(cfg: SubscriberConfig, deps: SubscriberDeps) {
     let url = match stream_url(&cfg.writer_url) {
         Ok(url) => url,
@@ -93,7 +101,6 @@ pub async fn run(cfg: SubscriberConfig, deps: SubscriberDeps) {
             Ok(()) => tracing::warn!("writer update stream closed"),
             Err(err) => tracing::warn!(%err, "writer update stream failed"),
         }
-        applier.deps.link.set_connected(false);
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(cfg.reconnect_max.max(backoff));
         if applier.was_healthy {
@@ -112,13 +119,15 @@ async fn connect_and_pump(
     applier: &mut Applier<LiveBackend>,
 ) -> Result<(), PumpError> {
     let mut request = url.into_client_request()?;
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {}", cfg.token).parse()?);
+    request.headers_mut().insert(
+        "authorization",
+        sensitive_header(&format!("Bearer {}", cfg.token))?,
+    );
     let (stream, _) = tokio_tungstenite::connect_async(request).await?;
     let (mut sink, mut source) = stream.split();
     tracing::info!(url, "connected to writer update stream");
     applier.deps.link.set_connected(true);
+    let _connection = DisconnectOnDrop(applier.deps.link.clone());
 
     loop {
         let frame = match tokio::time::timeout(IDLE_TIMEOUT, source.next()).await {
@@ -482,7 +491,7 @@ mod tests {
     use tokio::sync::broadcast::Receiver;
 
     use super::*;
-    use crate::api::realtime::RealtimeMessage;
+    use crate::realtime::RealtimeMessage;
 
     fn deps() -> (SubscriberDeps, RealtimeHub) {
         let realtime = RealtimeHub::new();
@@ -553,6 +562,47 @@ mod tests {
             }
         }
         out
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_reader_backoff_and_live_stream() {
+        use crate::shutdown::BackgroundTasks;
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        for disconnect in [false, true] {
+            let (deps, _) = deps();
+            let link = deps.link.clone();
+            let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = SubscriberConfig {
+                writer_url: format!("http://{}", socket.local_addr().unwrap()),
+                token: "test".into(),
+                replica_wait: Duration::ZERO,
+                reconnect_min: Duration::from_secs(3600),
+                reconnect_max: Duration::from_secs(3600),
+            };
+            let mut tasks = BackgroundTasks::default();
+            tasks.spawn(run(cfg, deps));
+            timeout(Duration::from_secs(5), async {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut connection = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while !link.is_connected() {
+                    tokio::task::yield_now().await;
+                }
+                if disconnect {
+                    connection.close(None).await.unwrap();
+                    while link.is_connected() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                assert!(tasks.stop().await);
+                assert!(!link.is_connected());
+                assert_eq!(Arc::strong_count(&link), 1);
+                assert_eq!(link.status().reconnects, 0);
+            })
+            .await
+            .expect("reader should exit without waiting for the idle or reconnect timeout");
+        }
     }
 
     #[test]

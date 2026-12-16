@@ -8,13 +8,13 @@ use chrono::Utc;
 use crate::api::error::ApiError;
 use crate::api::extract::resolve_engine;
 use crate::api::json::Json;
-use crate::api::state::AppState;
+use crate::api::state::QueryState;
 use crate::db::query::heartbeat::fetch_latest_heartbeat;
 use crate::model::api::EventStatusResponseSchema;
 
 #[tracing::instrument(skip(state), fields(server, event_id))]
 pub async fn event_status(
-    State(state): State<AppState>,
+    State(state): State<QueryState>,
     Path((server, event_id)): Path<(String, i64)>,
 ) -> Result<Json<EventStatusResponseSchema>, ApiError> {
     let engine = resolve_engine(&state, &server)?;

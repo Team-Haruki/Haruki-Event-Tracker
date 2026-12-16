@@ -21,9 +21,9 @@ use crate::db::entity::time_id;
 use crate::db::query::edge::{Edge, EdgeSpec, TimeWindow, edge_keys_select};
 use crate::db::query::web::RankSnapshotCut;
 use crate::db::table_name::{TableKind, intern};
-use crate::model::api::RankingLineScoreSchema;
+use crate::model::ranking::RankingLineScoreSchema;
 
-pub(crate) struct RankEdgeSpec {
+pub(super) struct RankEdgeSpec {
     pub backend: DatabaseBackend,
     pub tbl: &'static str,
     pub time_tbl: &'static str,
@@ -31,7 +31,7 @@ pub(crate) struct RankEdgeSpec {
     pub character_id: Option<i64>,
 }
 
-pub(crate) enum RankEdge {
+pub(super) enum RankEdge {
     Earliest,
     Latest,
 }
@@ -39,7 +39,7 @@ pub(crate) enum RankEdge {
 /// One row per rank: the earliest/latest `(timestamp, score)` within the
 /// optional `[start_time, end_time]` window, resolved via a per-rank edge
 /// probe (`db::query::edge`) joined back to the ranking and time tables.
-pub(crate) fn rank_edge_select(
+pub(super) fn rank_edge_select(
     spec: &RankEdgeSpec,
     ranks: &[i64],
     edge: RankEdge,
@@ -52,7 +52,7 @@ pub(crate) fn rank_edge_select(
 /// [`rank_edge_select`] under a commit cut: rows with `time_id` past
 /// `max_time_id` do not exist for the probes (see
 /// `db::query::web::latest_rank_cut`).
-pub(crate) fn rank_edge_select_until(
+pub(super) fn rank_edge_select_until(
     spec: &RankEdgeSpec,
     ranks: &[i64],
     edge: RankEdge,
@@ -120,7 +120,7 @@ fn join_rank_edge(spec: &RankEdgeSpec, edge_sub: SelectStatement) -> SelectState
 /// The pre-`edge` grouped form (`MIN/MAX(time_id) GROUP BY rank`), kept as
 /// the reference for the equivalence tests and the benchmark.
 #[cfg(test)]
-pub(crate) fn grouped_rank_edge_select(
+pub(super) fn grouped_rank_edge_select(
     spec: &RankEdgeSpec,
     ranks: &[i64],
     edge: RankEdge,
@@ -200,7 +200,7 @@ pub(crate) fn grouped_rank_edge_select(
 
 /// Runs a rank-edge select and indexes the rows by rank. Errors degrade to
 /// an empty map (see the module doc).
-pub(crate) async fn fetch_rank_edge_rows(
+pub(super) async fn fetch_rank_edge_rows(
     engine: &DatabaseEngine,
     stmt: &SelectStatement,
 ) -> HashMap<i64, RankingLineScoreSchema> {

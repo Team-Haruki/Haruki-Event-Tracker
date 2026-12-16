@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use crate::auth::{authenticated_redirects, sensitive_header};
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 
 // The tracker can run at second-level cadence; a hung upstream must fail
@@ -57,9 +58,11 @@ impl HarukiSekaiAPIClient {
             USER_AGENT,
             HeaderValue::from_str(&ua).map_err(|_| BuildError::InvalidToken)?,
         );
+        let mut client = reqwest::Client::builder();
         if !authorization.is_empty() {
-            let v = HeaderValue::from_str(authorization).map_err(|_| BuildError::InvalidToken)?;
+            let v = sensitive_header(authorization).map_err(|_| BuildError::InvalidToken)?;
             headers.insert(TOKEN_HEADER, v);
+            client = client.redirect(authenticated_redirects());
         }
 
         let timeout = if timeout.is_zero() {
@@ -72,7 +75,7 @@ impl HarukiSekaiAPIClient {
         } else {
             connect_timeout
         };
-        let http = reqwest::Client::builder()
+        let http = client
             .timeout(timeout)
             .connect_timeout(connect_timeout)
             .default_headers(headers)

@@ -26,6 +26,9 @@ pub struct DbNamingConfig {
 pub struct DbConfig {
     pub dialect: String,
     pub dsn: String,
+    /// Opt into persistent WAL on a local SQLite file. False leaves the
+    /// file's existing journal mode alone.
+    pub sqlite_wal: bool,
     pub max_open_conns: u32,
     pub max_idle_conns: u32,
     pub conn_max_lifetime: String,

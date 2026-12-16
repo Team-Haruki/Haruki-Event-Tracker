@@ -40,12 +40,13 @@ pub async fn ensure_user_table_extensions(
     event_id: i64,
     anonymizer: &UidAnonymizer,
 ) -> Result<(), DbErr> {
-    let table = intern(TableKind::EventUsers, event_id);
-    if !table_exists(engine, table).await? {
+    let table_name = TableKind::EventUsers.format(event_id);
+    if !table_exists(engine, &table_name).await? {
         return Err(DbErr::RecordNotFound(format!(
-            "table {table} does not exist"
+            "table {table_name} does not exist"
         )));
     }
+    let table = intern(TableKind::EventUsers, event_id);
     ensure_profile_columns(engine, table).await?;
 
     if !anonymizer.is_enabled() {
@@ -123,7 +124,7 @@ async fn ensure_column(
     Ok(())
 }
 
-async fn table_exists(engine: &DatabaseEngine, table: &'static str) -> Result<bool, DbErr> {
+pub(crate) async fn table_exists(engine: &DatabaseEngine, table: &str) -> Result<bool, DbErr> {
     let backend = engine.backend();
     let sql = match backend {
         DatabaseBackend::Sqlite => format!(

@@ -116,8 +116,16 @@ impl EventDataParser {
         &self,
         event_id: i64,
     ) -> Result<HashMap<i64, WorldBloomChapterStatus>, ParseError> {
+        self.chapter_statuses_at(event_id, Utc::now().timestamp_millis())
+            .await
+    }
+
+    async fn chapter_statuses_at(
+        &self,
+        event_id: i64,
+        now: i64,
+    ) -> Result<HashMap<i64, WorldBloomChapterStatus>, ParseError> {
         let chapters = self.load_world_bloom_chapter_data().await?;
-        let now = Utc::now().timestamp_millis();
         let mut out = HashMap::new();
         for chapter in chapters.iter() {
             if chapter.event_id != event_id {
@@ -154,8 +162,15 @@ impl EventDataParser {
     /// no event is active.
     #[tracing::instrument(skip(self), fields(server = %self.server))]
     pub async fn get_current_event_status(&self) -> Result<Option<EventStatus>, ParseError> {
+        self.current_event_with_clock(Utc::now).await
+    }
+
+    pub(crate) async fn current_event_with_clock(
+        &self,
+        clock: impl FnOnce() -> chrono::DateTime<Utc>,
+    ) -> Result<Option<EventStatus>, ParseError> {
         let events = self.load_event_data().await?;
-        let now = Utc::now().timestamp_millis();
+        let now = clock().timestamp_millis();
         for event in events.iter() {
             if !(event.start_at < now && now < event.closed_at) {
                 continue;
@@ -171,7 +186,7 @@ impl EventDataParser {
                 SekaiEventStatus::Ended
             };
             let chapter_statuses = if event.event_type == SekaiEventType::WorldBloom {
-                self.get_world_bloom_character_statuses(event.id).await?
+                self.chapter_statuses_at(event.id, now).await?
             } else {
                 HashMap::new()
             };

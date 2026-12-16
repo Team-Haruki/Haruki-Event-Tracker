@@ -1,5 +1,5 @@
 //! Per-player `(timestamp, score)` histories — what the cloud round metrics
-//! (`api::handler::leaderboard::round_metrics`) derive their speeds from.
+//! (`api::leaderboard::round_metrics`) derive their speeds from.
 //!
 //! A trace (`web::search_user_trace`) joins the users table for the public
 //! id string and carries the rank on every row; none of that reaches the
@@ -15,8 +15,8 @@ use sea_orm::{DbErr, ExprTrait, FromQueryResult};
 
 use crate::db::engine::DatabaseEngine;
 use crate::db::entity::time_id;
+use crate::db::query::alignment::time_ids_are_timestamps;
 use crate::db::query::edge::{TimeWindow, and_where_time_id_within};
-use crate::db::query::trace::time_ids_are_timestamps;
 use crate::db::query::user::{PublicUserIdMode, user_key_lookup};
 use crate::db::table_name::{TableKind, intern};
 use crate::model::enums::SekaiServerRegion;
@@ -31,7 +31,7 @@ pub struct ScoreSample {
 /// history), oldest first; World Bloom rows of the chapter when
 /// `character_id` is set. Skips the user id as a tracing field: for cloud
 /// callers it is the raw upstream UID.
-#[tracing::instrument(skip(engine, user_id), fields(event_id, character_id, end_time))]
+#[tracing::instrument(skip(engine, user_id), fields(region = %region, event_id, character_id, end_time))]
 pub async fn fetch_user_score_samples(
     engine: &DatabaseEngine,
     region: SekaiServerRegion,
@@ -51,7 +51,7 @@ pub async fn fetch_user_score_samples(
     // answers: the key lookup is an InitPlan whose row count the planner
     // cannot see, so a join to the time table became a hash join over every
     // time row (17 ms on CN 180 at 72k rows) for a player's dozen samples.
-    let aligned = time_ids_are_timestamps(engine, region, event_id).await?;
+    let aligned = time_ids_are_timestamps(engine, engine.conn(), event_id).await?;
     let mut stmt = Query::select();
     if aligned {
         stmt.expr_as(

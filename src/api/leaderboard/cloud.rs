@@ -2,9 +2,7 @@ use serde::Deserialize;
 
 use crate::api::error::ApiError;
 use crate::api::extract::ApiAudience;
-use crate::api::extract::parse_rank_query;
-use crate::api::json::Json;
-use crate::api::state::AppState;
+use crate::api::state::QueryState;
 use crate::model::api::{
     CloudCheckRoomResponseSchema, CloudLineResponseSchema, CloudRankInfoSchema,
     CloudRankProfileSchema, CloudRankQueryResponseSchema, CloudSpeedResponseSchema,
@@ -12,12 +10,12 @@ use crate::model::api::{
     RecordedRankData, WebRankingItemSchema,
 };
 
+use super::round_metrics;
 use super::snapshot::{
     SnapshotBuildRequest, build_rank_snapshots_response, ensure_current_is_user, resolve_user_rank,
 };
 use super::trace::{SubjectTraceQuery, build_subject_trace_response};
 use super::util::interval_seconds;
-use crate::api::handler::leaderboard::round_metrics;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,15 +33,14 @@ pub struct CloudQuery {
 }
 
 pub(crate) async fn cloud_query_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     query: CloudQuery,
-    raw_query: Option<String>,
+    ranks: Vec<i64>,
     include_round_metrics: bool,
-) -> Result<Json<CloudRankQueryResponseSchema>, ApiError> {
-    let ranks = parse_rank_query(raw_query.as_deref()).unwrap_or_default();
+) -> Result<CloudRankQueryResponseSchema, ApiError> {
     let include_adjacent = query.include_adjacent.unwrap_or(true);
     let include_profile = query.include_profile.unwrap_or(false);
     let snapshots = if !ranks.is_empty() {
@@ -114,7 +111,7 @@ pub(crate) async fn cloud_query_for_scope(
         .await;
     }
     let first = snapshots.items.first();
-    Ok(Json(CloudRankQueryResponseSchema {
+    Ok(CloudRankQueryResponseSchema {
         meta: snapshots.meta,
         ranks,
         previous: first
@@ -123,62 +120,44 @@ pub(crate) async fn cloud_query_for_scope(
         next: first
             .and_then(|item| item.next.as_ref())
             .and_then(|item| cloud_info_for_row(item, None, include_profile)),
-    }))
+    })
 }
 
 pub(crate) async fn cloud_check_room_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     query: CloudQuery,
-    raw_query: Option<String>,
-) -> Result<Json<CloudCheckRoomResponseSchema>, ApiError> {
-    let response = cloud_query_for_scope(
-        state,
-        server,
-        event_id,
-        character_id,
-        query,
-        raw_query,
-        true,
-    )
-    .await?;
-    let response = response.0;
+    ranks: Vec<i64>,
+) -> Result<CloudCheckRoomResponseSchema, ApiError> {
+    let response =
+        cloud_query_for_scope(state, server, event_id, character_id, query, ranks, true).await?;
     let ranks = response.ranks;
     let rank = ranks.first().cloned().ok_or(ApiError::NotFound)?;
-    Ok(Json(CloudCheckRoomResponseSchema {
+    Ok(CloudCheckRoomResponseSchema {
         meta: response.meta,
         rank,
         ranks,
         previous: response.previous,
         next: response.next,
-    }))
+    })
 }
 
 pub(crate) async fn cloud_line_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     mut query: CloudQuery,
-    raw_query: Option<String>,
-) -> Result<Json<CloudLineResponseSchema>, ApiError> {
+    ranks: Vec<i64>,
+) -> Result<CloudLineResponseSchema, ApiError> {
     query.include_adjacent = Some(false);
     // A line is a border score, not a player: it never carries a profile.
     query.include_profile = Some(false);
-    let response = cloud_query_for_scope(
-        state,
-        server,
-        event_id,
-        character_id,
-        query,
-        raw_query,
-        false,
-    )
-    .await?;
-    let response = response.0;
-    Ok(Json(CloudLineResponseSchema {
+    let response =
+        cloud_query_for_scope(state, server, event_id, character_id, query, ranks, false).await?;
+    Ok(CloudLineResponseSchema {
         meta: response.meta,
         ranks: response
             .ranks
@@ -188,17 +167,17 @@ pub(crate) async fn cloud_line_for_scope(
                 rank
             })
             .collect(),
-    }))
+    })
 }
 
 pub(crate) async fn cloud_speed_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     query: CloudQuery,
-    raw_query: Option<String>,
-) -> Result<Json<CloudSpeedResponseSchema>, ApiError> {
+    ranks: Vec<i64>,
+) -> Result<CloudSpeedResponseSchema, ApiError> {
     let interval = interval_seconds(query.interval);
     let unit_seconds = query.unit_seconds.unwrap_or(3600).clamp(1, 86_400);
     let snapshots = build_rank_snapshots_response(
@@ -207,7 +186,7 @@ pub(crate) async fn cloud_speed_for_scope(
         event_id,
         character_id,
         SnapshotBuildRequest {
-            ranks: parse_rank_query(raw_query.as_deref())?,
+            ranks,
             include_adjacent: false,
             include_metrics: true,
             interval,
@@ -230,21 +209,21 @@ pub(crate) async fn cloud_speed_for_scope(
                 info
             })
             .collect();
-    Ok(Json(CloudSpeedResponseSchema {
+    Ok(CloudSpeedResponseSchema {
         meta: snapshots.meta,
         speeds,
         interval_seconds: interval,
         unit_seconds,
-    }))
+    })
 }
 
 pub(crate) async fn cloud_trace_for_scope(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
     query: CloudQuery,
-) -> Result<Json<CloudTraceResponseSchema>, ApiError> {
+) -> Result<CloudTraceResponseSchema, ApiError> {
     let subject_type = query.subject_type.unwrap_or_else(|| "user".to_owned());
     let subject = query
         .subject
@@ -284,11 +263,11 @@ pub(crate) async fn cloud_trace_for_scope(
         .iter()
         .filter_map(|data| cloud_info_from_rank_data(data, Some(name.as_str()), None))
         .collect();
-    Ok(Json(CloudTraceResponseSchema {
+    Ok(CloudTraceResponseSchema {
         meta: trace.meta,
         subject: trace.subject,
         rank_data,
-    }))
+    })
 }
 
 fn cloud_infos_from_snapshots(
@@ -392,12 +371,10 @@ fn cloud_info_from_rank_data(
 
 #[cfg(test)]
 mod tests {
+    use super::super::util::meta;
     use super::*;
-    use crate::api::handler::leaderboard::service::util::meta;
     use crate::api::limiter::ApiQueryLimiter;
-    use crate::api::realtime::RealtimeHub;
-    use crate::api::state::AppState;
-    use crate::api::ws_ticket::WsTicketStore;
+    use crate::api::state::QueryState;
     use crate::config::ApiQueryConfig;
     use crate::db::query::web::tests::{
         seed_normal_event_with_history, seed_world_bloom_event_with_history, sqlite_engine,
@@ -413,7 +390,7 @@ mod tests {
     const NORMAL_EVENT: i64 = 801;
     const WORLD_BLOOM_EVENT: i64 = 802;
 
-    async fn test_state() -> AppState {
+    async fn test_state() -> QueryState {
         let engine = sqlite_engine().await;
         create_event_tables(&engine, SekaiServerRegion::Jp, NORMAL_EVENT, false)
             .await
@@ -423,14 +400,11 @@ mod tests {
             .await
             .unwrap();
         seed_world_bloom_event_with_history(&engine, WORLD_BLOOM_EVENT).await;
-        AppState::new(
+        QueryState::new(
             HashMap::from([(SekaiServerRegion::Jp, Arc::new(engine))]),
             None,
             ApiQueryLimiter::new(ApiQueryConfig::default(), [SekaiServerRegion::Jp]),
             UidAnonymizer::disabled(),
-            None,
-            RealtimeHub::new(),
-            WsTicketStore::default(),
         )
     }
 
@@ -458,12 +432,11 @@ mod tests {
             NORMAL_EVENT,
             None,
             query(),
-            Some("rank=2".into()),
+            vec![2],
             false,
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(response.ranks[0].rank, 2);
         assert_eq!(response.previous.unwrap().rank, 1);
         assert_eq!(response.next.unwrap().rank, 3);
@@ -474,11 +447,10 @@ mod tests {
             NORMAL_EVENT,
             None,
             query(),
-            Some("ranks=1,2".into()),
+            vec![1, 2],
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(check_room.rank.rank, 1);
         assert_eq!(check_room.ranks.len(), 2);
 
@@ -488,11 +460,10 @@ mod tests {
             NORMAL_EVENT,
             None,
             query(),
-            Some("rank=1&rank=3".into()),
+            vec![1, 3],
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(line.ranks.len(), 2);
         assert!(line.ranks.iter().all(|rank| rank.name.is_empty()));
 
@@ -502,11 +473,10 @@ mod tests {
             NORMAL_EVENT,
             None,
             query(),
-            Some("rank=1".into()),
+            vec![1],
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(speed.interval_seconds, 60);
         assert_eq!(speed.unit_seconds, 120);
 
@@ -516,12 +486,11 @@ mod tests {
             WORLD_BLOOM_EVENT,
             Some(17),
             query(),
-            Some("rank=1".into()),
+            vec![1],
             false,
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(world.ranks[0].character_id, Some(17));
     }
 
@@ -537,11 +506,10 @@ mod tests {
             NORMAL_EVENT,
             None,
             with_profile,
-            Some("ranks=1,2".into()),
+            vec![1, 2],
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         let profile = rich
             .rank
             .profile
@@ -579,12 +547,11 @@ mod tests {
             NORMAL_EVENT,
             None,
             query(),
-            Some("rank=1".into()),
+            vec![1],
             false,
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert!(plain.ranks[0].profile.is_none());
         assert!(
             !sonic_rs::to_string(&plain.ranks[0])
@@ -601,11 +568,10 @@ mod tests {
             NORMAL_EVENT,
             None,
             line_query,
-            Some("rank=1&rank=3".into()),
+            vec![1, 3],
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert!(line.ranks.iter().all(|rank| rank.profile.is_none()));
     }
 
@@ -667,21 +633,26 @@ mod tests {
             NORMAL_EVENT,
             None,
             by_user,
-            None,
+            vec![],
             false,
         )
         .await
-        .err()
-        .expect("a player no longer ranked must not resolve to another player");
+        .expect_err("a player no longer ranked must not resolve to another player");
         assert!(matches!(error, ApiError::NotFound));
 
         let mut by_user = query();
         by_user.user_id = Some("400".into());
-        let response =
-            cloud_query_for_scope(state, "jp".into(), NORMAL_EVENT, None, by_user, None, false)
-                .await
-                .unwrap()
-                .0;
+        let response = cloud_query_for_scope(
+            state,
+            "jp".into(),
+            NORMAL_EVENT,
+            None,
+            by_user,
+            vec![],
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(response.ranks[0].rank, 3);
         assert_eq!(response.ranks[0].user_id.as_deref(), Some("400"));
     }
@@ -697,12 +668,11 @@ mod tests {
             NORMAL_EVENT,
             None,
             by_user,
-            None,
+            vec![],
             false,
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(response.ranks[0].rank, 1);
 
         let error = cloud_query_for_scope(
@@ -711,12 +681,11 @@ mod tests {
             NORMAL_EVENT,
             None,
             query(),
-            None,
+            vec![],
             false,
         )
         .await
-        .err()
-        .expect("query without rank or user must fail");
+        .expect_err("query without rank or user must fail");
         assert!(matches!(error, ApiError::BadRequest(_)));
 
         let mut skip = query();
@@ -727,12 +696,11 @@ mod tests {
             NORMAL_EVENT,
             None,
             skip,
-            Some("ranks=1,999".into()),
+            vec![1, 999],
             false,
         )
         .await
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(response.ranks.len(), 1);
 
         let error = cloud_query_for_scope(
@@ -741,12 +709,11 @@ mod tests {
             NORMAL_EVENT,
             None,
             query(),
-            Some("rank=999".into()),
+            vec![999],
             false,
         )
         .await
-        .err()
-        .expect("missing rank must fail");
+        .expect_err("missing rank must fail");
         assert!(matches!(error, ApiError::NotFound));
     }
 
@@ -757,8 +724,7 @@ mod tests {
         user.subject = Some("100".into());
         let trace = cloud_trace_for_scope(state.clone(), "jp".into(), NORMAL_EVENT, None, user)
             .await
-            .unwrap()
-            .0;
+            .unwrap();
         assert_eq!(trace.subject.resolved_user_id.as_deref(), Some("100"));
         assert_eq!(trace.rank_data.len(), 2);
 
@@ -767,8 +733,7 @@ mod tests {
         rank.subject = Some("2".into());
         let trace = cloud_trace_for_scope(state.clone(), "jp".into(), NORMAL_EVENT, None, rank)
             .await
-            .unwrap()
-            .0;
+            .unwrap();
         assert_eq!(trace.subject.resolved_rank, Some(2));
 
         let mut world = query();
@@ -776,8 +741,7 @@ mod tests {
         world.subject = Some("1".into());
         let trace = cloud_trace_for_scope(state, "jp".into(), WORLD_BLOOM_EVENT, Some(17), world)
             .await
-            .unwrap()
-            .0;
+            .unwrap();
         assert_eq!(trace.rank_data[0].character_id, Some(17));
     }
 

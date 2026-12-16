@@ -7,13 +7,14 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT}
 use serde::Deserialize;
 use sonic_rs::JsonValueTrait;
 
+use crate::auth::{authenticated_redirects, sensitive_header};
 use crate::config::ToolboxConfig;
 use crate::model::enums::SekaiServerRegion;
 
 #[derive(Clone)]
 pub struct PrivateLookupVerifier {
     base_url: String,
-    auth_proxy_secret: Option<String>,
+    auth_proxy_secret: Option<HeaderValue>,
     client: reqwest::Client,
     bound: Arc<Mutex<BoundUserCache>>,
 }
@@ -111,12 +112,26 @@ struct ToolboxGameAccountBinding {
 impl PrivateLookupVerifier {
     pub fn from_config(config: &ToolboxConfig) -> Option<Self> {
         let base_url = normalize_base_url(&config.base_url)?;
-        let auth_proxy_secret = normalize_optional_header_value(&config.auth_proxy_secret);
+        let secret = config.auth_proxy_secret.trim();
+        // Told apart from "not configured" in the log, never by the value.
+        let rejected = |setting: &str| {
+            tracing::warn!(
+                setting,
+                "toolbox credential is not a valid header value; private lookups are disabled"
+            );
+        };
+        let auth_proxy_secret = (!secret.is_empty())
+            .then(|| sensitive_header(secret))
+            .transpose()
+            .inspect_err(|_| rejected("auth_proxy_secret"))
+            .ok()?;
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        if let Ok(value) = HeaderValue::from_str(config.authorization.trim())
-            && !value.as_bytes().is_empty()
-        {
+        let authorization = config.authorization.trim();
+        if !authorization.is_empty() {
+            let value = sensitive_header(authorization)
+                .inspect_err(|_| rejected("authorization"))
+                .ok()?;
             headers.insert(AUTHORIZATION, value);
         }
         if let Ok(value) = HeaderValue::from_str(config.user_agent.trim())
@@ -126,6 +141,7 @@ impl PrivateLookupVerifier {
         }
 
         let client = reqwest::Client::builder()
+            .redirect(authenticated_redirects())
             .default_headers(headers)
             .build()
             .ok()?;
@@ -184,9 +200,13 @@ impl PrivateLookupVerifier {
         user_id: &str,
     ) -> Result<(), PrivateLookupError> {
         let url = format!("{}/api/user/me", self.base_url);
-        let mut request = self.client.get(url).header("X-Kratos-Identity-Id", subject);
+        let identity = sensitive_header(subject).map_err(|_| PrivateLookupError::Upstream)?;
+        let mut request = self
+            .client
+            .get(url)
+            .header("X-Kratos-Identity-Id", identity);
         if let Some(secret) = &self.auth_proxy_secret {
-            request = request.header("X-Auth-Proxy-Secret", secret);
+            request = request.header("X-Auth-Proxy-Secret", secret.clone());
         }
         let response = request
             .send()
@@ -243,11 +263,6 @@ fn normalize_base_url(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn normalize_optional_header_value(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
-}
-
 fn normalize_toolbox_user_id(value: &sonic_rs::Value) -> Option<String> {
     value
         .as_str()
@@ -266,6 +281,19 @@ pub(crate) mod tests {
     use axum::routing::get;
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    #[test]
+    fn malformed_credentials_disable_the_verifier() {
+        for (authorization, secret) in [("bad\nvalue", ""), ("", "bad\nvalue")] {
+            let config = ToolboxConfig {
+                base_url: "http://localhost".into(),
+                authorization: authorization.into(),
+                auth_proxy_secret: secret.into(),
+                ..ToolboxConfig::default()
+            };
+            assert!(PrivateLookupVerifier::from_config(&config).is_none());
+        }
+    }
 
     #[tokio::test]
     async fn verifies_bound_account_and_forwards_auth_proxy_headers() {

@@ -2,10 +2,18 @@ use sha2::{Digest, Sha256};
 
 use crate::model::enums::SekaiServerRegion;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct UidAnonymizer {
     enabled: bool,
     salt: String,
+}
+
+impl std::fmt::Debug for UidAnonymizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UidAnonymizer")
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 impl UidAnonymizer {
@@ -44,6 +52,10 @@ pub fn unique_user_id(
     salt: &str,
 ) -> String {
     let input = format!("{server}-event-{event_id}-{user_id}-{salt}");
+    sha256_hex(&input)
+}
+
+pub(crate) fn sha256_hex(input: &str) -> String {
     let hash = Sha256::digest(input.as_bytes());
     let mut out = String::with_capacity(64);
     for byte in hash {
@@ -56,6 +68,12 @@ pub fn unique_user_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_omits_the_anonymization_salt() {
+        let anon = UidAnonymizer::enabled("synthetic-secret-salt");
+        assert!(!format!("{anon:#?}").contains("synthetic-secret-salt"));
+    }
 
     #[test]
     fn unique_id_is_stable_lowercase_sha256_hex() {

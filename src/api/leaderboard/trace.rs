@@ -1,10 +1,10 @@
 use serde::Deserialize;
 
+use super::response_cache::{cached_subject_trace_json, cached_trace_columns_json};
 use crate::api::cache::CachedJson;
 use crate::api::error::ApiError;
 use crate::api::extract::{ApiAudience, prepare_audience_user_id_mode, resolve_region_engine};
-use crate::api::handler::web::{cached_subject_trace_json, cached_trace_columns_json};
-use crate::api::state::AppState;
+use crate::api::state::QueryState;
 use crate::db::engine::DatabaseEngine;
 use crate::db::query::ranking::{fetch_latest_ranking, fetch_latest_ranking_by_rank};
 use crate::db::query::user::{PublicUserIdMode, get_user_data};
@@ -18,7 +18,9 @@ use crate::model::api::{
 };
 use crate::model::trace_columns::TraceColumns;
 
-use super::util::{meta, rank_of_item, timestamp_of_rank_data, user_id_of_rank_data};
+use super::util::{
+    meta, rank_of_item, timestamp_of_rank_data, user_cache_key, user_id_of_rank_data,
+};
 
 const MAX_TRACE_LIMIT: u64 = 10_000;
 
@@ -35,7 +37,7 @@ pub struct SubjectTraceQuery {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_subject_trace_response(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
@@ -65,7 +67,7 @@ pub(super) async fn build_subject_trace_response(
 /// range (see `cached_subject_trace_json`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_subject_trace_json(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
@@ -79,7 +81,7 @@ pub(super) async fn build_subject_trace_json(
         include_current,
         filter,
         suffix,
-    } = subject_trace_key(&query, &subject, character_id, cache_prefix, audience);
+    } = subject_trace_key(&query, &subject, character_id, cache_prefix, audience)?;
     let cache_server = server.clone();
     let fetch = async {
         let (region, engine) = resolve_region_engine(&state, &server)?;
@@ -185,7 +187,7 @@ pub(super) async fn build_subject_trace_json(
 /// rows is the same 404 the row form answers.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_subject_trace_columns_json(
-    state: AppState,
+    state: QueryState,
     server: String,
     event_id: i64,
     character_id: Option<i64>,
@@ -196,7 +198,7 @@ pub(super) async fn build_subject_trace_columns_json(
 ) -> Result<bytes::Bytes, ApiError> {
     let suffix = format!(
         "{}:columns",
-        subject_trace_key(&query, &subject, character_id, cache_prefix, audience).suffix
+        subject_trace_key(&query, &subject, character_id, cache_prefix, audience)?.suffix
     );
     let cache_server = server.clone();
     let cache_state = state.clone();
@@ -235,14 +237,17 @@ fn subject_trace_key<'a>(
     character_id: Option<i64>,
     cache_prefix: &str,
     audience: ApiAudience,
-) -> SubjectTraceKey<'a> {
+) -> Result<SubjectTraceKey<'a>, ApiError> {
     let subject_type = query.subject_type.as_deref().unwrap_or("user");
+    if !subject_type.eq_ignore_ascii_case("user") && !subject_type.eq_ignore_ascii_case("rank") {
+        return Err(ApiError::BadRequest(
+            "subjectType must be user or rank".into(),
+        ));
+    }
     let include_current = query.include_current.unwrap_or(true);
-    // Cloud subjects are raw upstream UIDs; keep those out of the Redis
-    // keyspace by hashing. Web subjects are already public unique_ids.
     let subject_key = match audience {
-        ApiAudience::Cloud => hashed_subject(subject),
-        ApiAudience::Web => subject.to_owned(),
+        ApiAudience::Web if subject_type.eq_ignore_ascii_case("rank") => subject.to_owned(),
+        _ => user_cache_key(audience, subject),
     };
     let filter = WebTraceFilter {
         start_time: query.start_time,
@@ -260,22 +265,12 @@ fn subject_trace_key<'a>(
             filter.start_time, filter.end_time, filter.cursor, filter.limit
         ),
     };
-    SubjectTraceKey {
+    Ok(SubjectTraceKey {
         subject_type,
         include_current,
         filter,
         suffix,
-    }
-}
-
-pub(super) fn hashed_subject(subject: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(subject.as_bytes());
-    let mut out = String::with_capacity(16);
-    for byte in &digest[..8] {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    })
 }
 
 /// Whether a cursor poll can only come back empty: the subject's newest
@@ -346,11 +341,6 @@ async fn resolve_subject(
             kind: SubjectKind::Rank,
             latest_timestamp,
         });
-    }
-    if !subject_type.eq_ignore_ascii_case("user") {
-        return Err(ApiError::BadRequest(
-            "subjectType must be user or rank".into(),
-        ));
     }
     let current = if include_current {
         match character_id {
