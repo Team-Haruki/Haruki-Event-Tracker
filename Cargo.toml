@@ -121,7 +121,7 @@ opendal = { version = "0.57", default-features = false, features = ["services-fs
 
 [dev-dependencies]
 # Parse production module references in the architecture tests.
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "3", features = ["full", "visit"] }
 tokio = { version = "1.52", features = ["full", "test-util", "macros"] }
 # Decoders for the compression tests; the same features tower-http enables.
 async-compression = { version = "0.4", features = ["tokio", "gzip", "brotli", "zstd"] }
