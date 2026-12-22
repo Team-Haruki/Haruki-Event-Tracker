@@ -193,16 +193,7 @@ impl PrivateLookupVerifier {
             .default_headers(headers)
             .build()
             .ok()?;
-        match lookup {
-            Lookup::BindingCheck => tracing::info!(
-                "private lookups use the Toolbox binding check with toolbox.binding_check_token; \
-                 toolbox.auth_proxy_secret and toolbox.authorization are not used"
-            ),
-            Lookup::UserProfile { .. } => tracing::info!(
-                "private lookups read the Toolbox user profile with toolbox.auth_proxy_secret or \
-                 toolbox.authorization; set toolbox.binding_check_token to use the binding check"
-            ),
-        }
+        log_active_way(&lookup, !config.authorization.trim().is_empty());
         Some(Self {
             base_url,
             lookup,
@@ -282,7 +273,7 @@ impl PrivateLookupVerifier {
             .body(question)
             .send()
             .await
-            .map_err(|_| PrivateLookupError::Upstream)?;
+            .map_err(toolbox_unreachable)?;
         let status = response.status();
         if status != StatusCode::OK {
             // Any refusal concerns Tracker, not the user: 401 is a token
@@ -293,13 +284,16 @@ impl PrivateLookupVerifier {
             );
             return Err(PrivateLookupError::Upstream);
         }
-        let body = response
-            .bytes()
-            .await
-            .map_err(|_| PrivateLookupError::Upstream)?;
+        let body = response.bytes().await.map_err(toolbox_unreachable)?;
         sonic_rs::from_slice::<BindingCheckResponse>(&body)
             .map(|answer| answer.bound)
-            .map_err(|_| PrivateLookupError::Upstream)
+            .map_err(|_| {
+                tracing::warn!(
+                    "Toolbox answered the binding check with neither yes nor no; \
+                     check toolbox.base_url"
+                );
+                PrivateLookupError::Upstream
+            })
     }
 
     async fn profile_has_binding(
@@ -318,10 +312,7 @@ impl PrivateLookupVerifier {
         if let Some(secret) = auth_proxy_secret {
             request = request.header("X-Auth-Proxy-Secret", secret.clone());
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| PrivateLookupError::Upstream)?;
+        let response = request.send().await.map_err(toolbox_unreachable)?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED {
             return Err(PrivateLookupError::Unauthorized);
@@ -330,10 +321,7 @@ impl PrivateLookupVerifier {
             return Err(PrivateLookupError::Upstream);
         }
 
-        let body = response
-            .bytes()
-            .await
-            .map_err(|_| PrivateLookupError::Upstream)?;
+        let body = response.bytes().await.map_err(toolbox_unreachable)?;
         let response = sonic_rs::from_slice::<ToolboxResponse<ToolboxUserSettings>>(&body)
             .map_err(|_| PrivateLookupError::Upstream)?;
         let Some(settings) = response.updated_data else {
@@ -360,6 +348,42 @@ impl PrivateLookupVerifier {
                     .is_some_and(|value| value == requested_user_id)
         }))
     }
+}
+
+fn log_active_way(lookup: &Lookup, authorization: bool) {
+    match lookup {
+        Lookup::BindingCheck => tracing::info!(
+            "private lookups use the Toolbox binding check with toolbox.binding_check_token; \
+             toolbox.auth_proxy_secret and toolbox.authorization are not used"
+        ),
+        // Also what a misspelled binding_check_token looks like, because
+        // unknown keys are ignored on load.
+        Lookup::UserProfile {
+            auth_proxy_secret: None,
+        } if !authorization => tracing::warn!(
+            "private lookups read the Toolbox user profile, but no Toolbox credential is set; \
+             set toolbox.binding_check_token to use the binding check"
+        ),
+        Lookup::UserProfile { auth_proxy_secret } => tracing::info!(
+            auth_proxy_secret = auth_proxy_secret.is_some(),
+            authorization,
+            "private lookups read the Toolbox user profile; \
+             set toolbox.binding_check_token to use the binding check"
+        ),
+    }
+}
+
+/// Logs the kind of failure only: the error itself names the address.
+fn toolbox_unreachable(err: reqwest::Error) -> PrivateLookupError {
+    let reason = if err.is_connect() {
+        "connect"
+    } else if err.is_timeout() {
+        "timeout"
+    } else {
+        "other"
+    };
+    tracing::warn!(reason, "no answer from Toolbox for a private lookup");
+    PrivateLookupError::Upstream
 }
 
 /// `None` also for a token with a space in it, such as a pasted
