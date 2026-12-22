@@ -94,9 +94,10 @@ privacy:
 # 校验方式在启动时确定，并写入一行日志：
 #   - 填了 binding_check_token：用本服务专用的凭据向 Toolbox 做绑定检查，只得到是或否。
 #     auth_proxy_secret 与 authorization 不再使用，可以清空。
-#   - 留空：沿用旧方式，用 auth_proxy_secret（或 authorization）读取 Toolbox 当前用户接口。
+#   - 留空：沿用旧方式，用 auth_proxy_secret（或 authorization）读取 Toolbox 当前用户接口。三项凭据都为空时记录告警。
 # 切换顺序：先在 Toolbox 后端配置 event_tracker.binding_check_token_sha256 并重启，再逐台填写 binding_check_token。
-#      后端未启用检查或凭据不符时返回 503 并记录告警，不会退回旧方式。
+#      后端只接受一个凭据：只生成一次，访问同一后端的所有实例填写相同的值。以后更换时，尚未换成新值的实例会返回 503。
+#      检查失败时返回 503 并在日志中告警（后端未启用检查为 404，凭据不符为 401，连不上或超时会写明原因），不会退回旧方式。
 toolbox:
   base_url: ""               # 例如 http://toolbox-backend:16666，请填最终地址。携带身份的请求仅跟随同源重定向
   binding_check_token: ""    # 绑定检查专用凭据，例如 openssl rand -hex 32 的输出，不带 "Bearer " 前缀。后端只保存它的 SHA-256：printf %s "$TOKEN" | sha256sum
