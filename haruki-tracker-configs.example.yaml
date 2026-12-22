@@ -88,13 +88,20 @@ privacy:
 # ============================================================================
 # Toolbox 私有查询校验配置
 # ============================================================================
-# /api/v2/web/.../private/... 原始 UID 查询会先调用 Toolbox 当前用户接口，
+# /api/v2/web/.../private/... 原始 UID 查询会先向 Toolbox 后端
 #      校验 Oathkeeper/Kratos 登录身份是否绑定了目标区服 UID。
 # 地址留空或凭据无法解析为 HTTP 请求头时，私有查询校验不可用，已登录请求返回 503。
+# 校验方式在启动时确定，并写入一行日志：
+#   - 填了 binding_check_token：用本服务专用的凭据向 Toolbox 做绑定检查，只得到是或否。
+#     auth_proxy_secret 与 authorization 不再使用，可以清空。
+#   - 留空：沿用旧方式，用 auth_proxy_secret（或 authorization）读取 Toolbox 当前用户接口。
+# 切换顺序：先在 Toolbox 后端配置 event_tracker.binding_check_token_sha256 并重启，再逐台填写 binding_check_token。
+#      后端未启用检查或凭据不符时返回 503 并记录告警，不会退回旧方式。
 toolbox:
   base_url: ""               # 例如 http://toolbox-backend:16666，请填最终地址。携带身份的请求仅跟随同源重定向
-  auth_proxy_secret: ""      # 本服务调用 Toolbox 后端时出示的凭据，填后端的 AUTH_PROXY_TRUSTED_VALUE（Oathkeeper shared secret）。入站校验见 backend.identity_proxy_secret
-  authorization: ""          # 如需兼容旧内部鉴权可填写 Authorization 完整值，通常留空
+  binding_check_token: ""    # 绑定检查专用凭据，例如 openssl rand -hex 32 的输出，不带 "Bearer " 前缀。后端只保存它的 SHA-256：printf %s "$TOKEN" | sha256sum
+  auth_proxy_secret: ""      # 旧方式的凭据，仅在 binding_check_token 留空时使用。本服务调用 Toolbox 后端时出示的凭据，填后端的 AUTH_PROXY_TRUSTED_VALUE（Oathkeeper shared secret）。入站校验见 backend.identity_proxy_secret
+  authorization: ""          # 旧方式如需兼容旧内部鉴权可填写 Authorization 完整值，通常留空
   user_agent: "Haruki-Event-Tracker/private-lookup"
   verify_cache_ttl_secs: 45      # 「该登录身份绑定了该区服 UID」的肯定结果在进程内复用的秒数；0 表示每次请求都问 Toolbox。否定结果从不缓存；解绑最多延迟一个 TTL 生效
   verify_cache_max_entries: 4096 # 进程内肯定结果缓存的条数上限

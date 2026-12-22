@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
-use serde::Deserialize;
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
+use serde::{Deserialize, Serialize};
 use sonic_rs::JsonValueTrait;
 
 use crate::auth::{authenticated_redirects, sensitive_header};
@@ -14,14 +14,41 @@ use crate::model::enums::SekaiServerRegion;
 #[derive(Clone)]
 pub struct PrivateLookupVerifier {
     base_url: String,
-    auth_proxy_secret: Option<HeaderValue>,
+    lookup: Lookup,
     client: reqwest::Client,
     bound: Arc<Mutex<BoundUserCache>>,
 }
 
+/// How Toolbox is asked. The configuration decides once at start. A failed
+/// binding check never falls back to the user profile.
+#[derive(Clone)]
+enum Lookup {
+    /// One yes or no about one account, with Tracker's own token.
+    BindingCheck,
+    /// The profile of the user, asked like the identity proxy does. Used until
+    /// `toolbox.binding_check_token` is set.
+    UserProfile {
+        auth_proxy_secret: Option<HeaderValue>,
+    },
+}
+
+const BINDING_CHECK_PATH: &str = "/internal/event-tracker/binding-check";
+
+#[derive(Serialize)]
+struct BindingCheckRequest<'a> {
+    identity_id: &'a str,
+    server: SekaiServerRegion,
+    game_user_id: &'a str,
+}
+
+#[derive(Deserialize)]
+struct BindingCheckResponse {
+    bound: bool,
+}
+
 /// Positive `verify_bound_user` answers, reused for a TTL so a viewer's
 /// every push (each private detail refresh and WebSocket frame) doesn't
-/// cost Toolbox a `/api/user/me`. Rejections are never stored: a binding
+/// cost Toolbox a lookup. Rejections are never stored: a binding
 /// that was just made shows up on the next request, an unbinding within a
 /// TTL.
 struct BoundUserCache {
@@ -111,8 +138,10 @@ struct ToolboxGameAccountBinding {
 
 impl PrivateLookupVerifier {
     pub fn from_config(config: &ToolboxConfig) -> Option<Self> {
-        let base_url = normalize_base_url(&config.base_url)?;
-        let secret = config.auth_proxy_secret.trim();
+        let Some(base_url) = normalize_base_url(&config.base_url) else {
+            tracing::info!("private lookups are off: toolbox.base_url is empty");
+            return None;
+        };
         // Told apart from "not configured" in the log, never by the value.
         let rejected = |setting: &str| {
             tracing::warn!(
@@ -120,20 +149,32 @@ impl PrivateLookupVerifier {
                 "toolbox credential is not a valid header value; private lookups are disabled"
             );
         };
-        let auth_proxy_secret = (!secret.is_empty())
-            .then(|| sensitive_header(secret))
-            .transpose()
-            .inspect_err(|_| rejected("auth_proxy_secret"))
-            .ok()?;
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        let authorization = config.authorization.trim();
-        if !authorization.is_empty() {
-            let value = sensitive_header(authorization)
-                .inspect_err(|_| rejected("authorization"))
+        let token = config.binding_check_token.trim();
+        let lookup = if token.is_empty() {
+            let secret = config.auth_proxy_secret.trim();
+            let auth_proxy_secret = (!secret.is_empty())
+                .then(|| sensitive_header(secret))
+                .transpose()
+                .inspect_err(|_| rejected("auth_proxy_secret"))
                 .ok()?;
+            let authorization = config.authorization.trim();
+            if !authorization.is_empty() {
+                let value = sensitive_header(authorization)
+                    .inspect_err(|_| rejected("authorization"))
+                    .ok()?;
+                headers.insert(AUTHORIZATION, value);
+            }
+            Lookup::UserProfile { auth_proxy_secret }
+        } else {
+            let Some(value) = bearer_header(token) else {
+                rejected("binding_check_token");
+                return None;
+            };
             headers.insert(AUTHORIZATION, value);
-        }
+            Lookup::BindingCheck
+        };
         if let Ok(value) = HeaderValue::from_str(config.user_agent.trim())
             && !value.as_bytes().is_empty()
         {
@@ -145,9 +186,19 @@ impl PrivateLookupVerifier {
             .default_headers(headers)
             .build()
             .ok()?;
+        match lookup {
+            Lookup::BindingCheck => tracing::info!(
+                "private lookups use the Toolbox binding check with toolbox.binding_check_token; \
+                 toolbox.auth_proxy_secret and toolbox.authorization are not used"
+            ),
+            Lookup::UserProfile { .. } => tracing::info!(
+                "private lookups read the Toolbox user profile with toolbox.auth_proxy_secret or \
+                 toolbox.authorization; set toolbox.binding_check_token to use the binding check"
+            ),
+        }
         Some(Self {
             base_url,
-            auth_proxy_secret,
+            lookup,
             client,
             bound: Arc::new(Mutex::new(BoundUserCache::new(
                 Duration::from_secs(config.verify_cache_ttl_secs),
@@ -178,7 +229,16 @@ impl PrivateLookupVerifier {
         if self.cached_bound(&key) {
             return Ok(());
         }
-        self.lookup_bound_user(subject, server, user_id).await?;
+        let bound = match &self.lookup {
+            Lookup::BindingCheck => self.check_binding(subject, server, user_id.trim()).await?,
+            Lookup::UserProfile { auth_proxy_secret } => {
+                self.profile_has_binding(auth_proxy_secret.as_ref(), subject, server, user_id)
+                    .await?
+            }
+        };
+        if !bound {
+            return Err(PrivateLookupError::Forbidden);
+        }
         self.bound
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -193,19 +253,62 @@ impl PrivateLookupVerifier {
             .is_bound(key, Instant::now())
     }
 
-    async fn lookup_bound_user(
+    async fn check_binding(
         &self,
         subject: &str,
         server: SekaiServerRegion,
         user_id: &str,
-    ) -> Result<(), PrivateLookupError> {
+    ) -> Result<bool, PrivateLookupError> {
+        if user_id.is_empty() {
+            return Ok(false);
+        }
+        let question = sonic_rs::to_vec(&BindingCheckRequest {
+            identity_id: subject,
+            server,
+            game_user_id: user_id,
+        })
+        .map_err(|_| PrivateLookupError::Upstream)?;
+        let response = self
+            .client
+            .post(format!("{}{BINDING_CHECK_PATH}", self.base_url))
+            .header(CONTENT_TYPE, "application/json")
+            .body(question)
+            .send()
+            .await
+            .map_err(|_| PrivateLookupError::Upstream)?;
+        let status = response.status();
+        if status != StatusCode::OK {
+            // Any refusal concerns Tracker, not the user: 401 is a token
+            // Toolbox does not know, 404 a Toolbox without the check.
+            tracing::warn!(
+                status = status.as_u16(),
+                "Toolbox did not answer the binding check"
+            );
+            return Err(PrivateLookupError::Upstream);
+        }
+        let body = response
+            .bytes()
+            .await
+            .map_err(|_| PrivateLookupError::Upstream)?;
+        sonic_rs::from_slice::<BindingCheckResponse>(&body)
+            .map(|answer| answer.bound)
+            .map_err(|_| PrivateLookupError::Upstream)
+    }
+
+    async fn profile_has_binding(
+        &self,
+        auth_proxy_secret: Option<&HeaderValue>,
+        subject: &str,
+        server: SekaiServerRegion,
+        user_id: &str,
+    ) -> Result<bool, PrivateLookupError> {
         let url = format!("{}/api/user/me", self.base_url);
         let identity = sensitive_header(subject).map_err(|_| PrivateLookupError::Upstream)?;
         let mut request = self
             .client
             .get(url)
             .header("X-Kratos-Identity-Id", identity);
-        if let Some(secret) = &self.auth_proxy_secret {
+        if let Some(secret) = auth_proxy_secret {
             request = request.header("X-Auth-Proxy-Secret", secret.clone());
         }
         let response = request
@@ -235,12 +338,12 @@ impl PrivateLookupVerifier {
             .map(str::trim)
             .is_some_and(|value| !value.is_empty() && value != subject)
         {
-            return Err(PrivateLookupError::Forbidden);
+            return Ok(false);
         }
 
         let requested_server = server.to_string();
         let requested_user_id = user_id.trim();
-        let bound = settings.game_account_bindings.iter().any(|binding| {
+        Ok(settings.game_account_bindings.iter().any(|binding| {
             binding
                 .server
                 .trim()
@@ -248,14 +351,17 @@ impl PrivateLookupVerifier {
                 && normalize_toolbox_user_id(&binding.user_id)
                     .as_deref()
                     .is_some_and(|value| value == requested_user_id)
-        });
-
-        if bound {
-            Ok(())
-        } else {
-            Err(PrivateLookupError::Forbidden)
-        }
+        }))
     }
+}
+
+/// `None` also for a token with a space in it, such as a pasted
+/// `Bearer <token>`.
+fn bearer_header(token: &str) -> Option<HeaderValue> {
+    if token.contains(char::is_whitespace) {
+        return None;
+    }
+    sensitive_header(&format!("Bearer {token}")).ok()
 }
 
 fn normalize_base_url(value: &str) -> Option<String> {
@@ -277,7 +383,8 @@ fn normalize_toolbox_user_id(value: &sonic_rs::Value) -> Option<String> {
 pub(crate) mod tests {
     use super::*;
     use axum::Router;
-    use axum::http::HeaderMap;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, Uri};
     use axum::routing::get;
     use std::sync::Arc;
     use tokio::sync::Mutex;
@@ -293,6 +400,114 @@ pub(crate) mod tests {
             };
             assert!(PrivateLookupVerifier::from_config(&config).is_none());
         }
+        for token in ["bad\nvalue", "Bearer tracker-token"] {
+            let config = ToolboxConfig {
+                base_url: "http://localhost".into(),
+                binding_check_token: token.into(),
+                auth_proxy_secret: "shared-secret".into(),
+                ..ToolboxConfig::default()
+            };
+            assert!(PrivateLookupVerifier::from_config(&config).is_none());
+        }
+        // The binding check does not read the older credentials.
+        let config = ToolboxConfig {
+            base_url: "http://localhost".into(),
+            binding_check_token: "tracker-token".into(),
+            auth_proxy_secret: "bad\nvalue".into(),
+            authorization: "bad\nvalue".into(),
+            ..ToolboxConfig::default()
+        };
+        assert!(PrivateLookupVerifier::from_config(&config).is_some());
+    }
+
+    #[tokio::test]
+    async fn binding_check_sends_only_its_own_token() {
+        let toolbox = FakeToolbox::answering(StatusCode::OK, r#"{"bound":true}"#).await;
+        let verifier = toolbox.verifier();
+        for _ in 0..2 {
+            verifier
+                .verify_bound_user(
+                    " identity-1 ",
+                    Some("identity-1"),
+                    SekaiServerRegion::Jp,
+                    " 123456789 ",
+                )
+                .await
+                .expect("bound account should verify");
+        }
+
+        let requests = toolbox.requests.lock().await;
+        assert_eq!(requests.len(), 1, "a positive answer is reused");
+        let (target, headers, body) = &requests[0];
+        assert_eq!(target, "POST /internal/event-tracker/binding-check");
+        assert_eq!(
+            body,
+            r#"{"identity_id":"identity-1","server":"jp","game_user_id":"123456789"}"#
+        );
+        let authorization: Vec<_> = headers.get_all("authorization").iter().collect();
+        assert_eq!(authorization, ["Bearer tracker-token"]);
+        assert_eq!(headers["content-type"], "application/json");
+        assert!(!headers.contains_key("x-auth-proxy-secret"));
+        assert!(!headers.contains_key("x-kratos-identity-id"));
+    }
+
+    #[tokio::test]
+    async fn binding_check_answers_other_than_yes_are_neither_cached_nor_retried() {
+        let ok = StatusCode::OK;
+        for (status, body, forbidden) in [
+            (ok, r#"{"bound":false}"#, true),
+            (ok, r#"{"bound":"true"}"#, false),
+            (ok, "{}", false),
+            (ok, "", false),
+            (StatusCode::NO_CONTENT, "", false),
+            (StatusCode::BAD_REQUEST, "{}", false),
+            // Toolbox refuses Tracker here. The user is logged in.
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":"unauthorized"}"#,
+                false,
+            ),
+            (StatusCode::NOT_FOUND, r#"{"bound":true}"#, false),
+            (StatusCode::SERVICE_UNAVAILABLE, r#"{"bound":true}"#, false),
+        ] {
+            let toolbox = FakeToolbox::answering(status, body).await;
+            let verifier = toolbox.verifier();
+            for asked in 1..=2 {
+                let err = verifier
+                    .verify_bound_user("identity-1", None, SekaiServerRegion::Jp, "123456789")
+                    .await
+                    .expect_err("only a yes opens the account");
+                assert!(
+                    if forbidden {
+                        matches!(err, PrivateLookupError::Forbidden)
+                    } else {
+                        matches!(err, PrivateLookupError::Upstream)
+                    },
+                    "{status} {body}: {err:?}"
+                );
+                let requests = toolbox.requests.lock().await;
+                assert_eq!(requests.len(), asked, "{status} {body}");
+                assert!(
+                    requests
+                        .iter()
+                        .all(|(target, ..)| target.starts_with("POST "))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn binding_check_is_not_asked_without_an_account_or_for_another_owner() {
+        let toolbox = FakeToolbox::answering(StatusCode::OK, r#"{"bound":true}"#).await;
+        let verifier = toolbox.verifier();
+        for (owner, user_id) in [(None, " "), (Some("identity-2"), "123456789")] {
+            let err = verifier
+                .verify_bound_user("identity-1", owner, SekaiServerRegion::Jp, user_id)
+                .await
+                .expect_err("nothing to ask");
+            assert!(matches!(err, PrivateLookupError::Forbidden));
+        }
+        assert!(toolbox.requests.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -305,6 +520,7 @@ pub(crate) mod tests {
         .await;
         let verifier = PrivateLookupVerifier::from_config(&ToolboxConfig {
             base_url,
+            binding_check_token: " ".to_owned(),
             auth_proxy_secret: "shared-secret".to_owned(),
             user_agent: "verifier-test".to_owned(),
             ..ToolboxConfig::default()
@@ -493,6 +709,50 @@ pub(crate) mod tests {
         let mut disabled = BoundUserCache::new(Duration::ZERO, 2);
         disabled.insert(key("1"), start);
         assert!(disabled.entries.is_empty());
+    }
+
+    /// Method and path, headers, body.
+    type SeenRequest = (String, HeaderMap, String);
+
+    /// Gives every request the same answer and remembers what was asked.
+    struct FakeToolbox {
+        base_url: String,
+        requests: Arc<Mutex<Vec<SeenRequest>>>,
+    }
+
+    impl FakeToolbox {
+        async fn answering(status: StatusCode, answer: &'static str) -> Self {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let app = Router::new()
+                .fallback(
+                    move |State(requests): State<Arc<Mutex<Vec<SeenRequest>>>>,
+                          method: axum::http::Method,
+                          uri: Uri,
+                          headers: HeaderMap,
+                          body: String| async move {
+                        let target = format!("{method} {uri}");
+                        requests.lock().await.push((target, headers, body));
+                        (status, answer)
+                    },
+                )
+                .with_state(requests.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { base_url, requests }
+        }
+
+        /// Configured with the older credentials as well, as during an update.
+        fn verifier(&self) -> PrivateLookupVerifier {
+            PrivateLookupVerifier::from_config(&ToolboxConfig {
+                base_url: self.base_url.clone(),
+                binding_check_token: " tracker-token\n".to_owned(),
+                auth_proxy_secret: "shared-secret".to_owned(),
+                authorization: "Bearer older-token".to_owned(),
+                ..ToolboxConfig::default()
+            })
+            .expect("verifier")
+        }
     }
 
     pub(crate) async fn spawn_toolbox(

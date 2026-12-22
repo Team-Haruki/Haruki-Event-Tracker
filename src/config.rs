@@ -280,6 +280,9 @@ pub struct PrivacyConfig {
 #[serde(default)]
 pub struct ToolboxConfig {
     pub base_url: String,
+    /// Tracker's own bearer token for the binding check of Toolbox. While it
+    /// is empty, `auth_proxy_secret` and `authorization` are used instead.
+    pub binding_check_token: String,
     pub auth_proxy_secret: String,
     pub authorization: String,
     pub user_agent: String,
@@ -295,6 +298,7 @@ impl Default for ToolboxConfig {
     fn default() -> Self {
         Self {
             base_url: String::new(),
+            binding_check_token: String::new(),
             auth_proxy_secret: String::new(),
             authorization: String::new(),
             user_agent: String::new(),
@@ -521,6 +525,8 @@ cluster:
   token: secret
   writer_url: http://writer:8777
   replica_wait_ms: 0
+toolbox:
+  binding_check_token: tracker-token
 cloud_api:
   tokens: ["a", "b"]
 "#,
@@ -534,6 +540,7 @@ cloud_api:
         assert_eq!(cfg.cluster.writer_url, "http://writer:8777");
         assert_eq!(cfg.cluster.replica_wait_ms, 0);
         assert_eq!(cfg.cloud_api.tokens, vec!["a", "b"]);
+        assert_eq!(cfg.toolbox.binding_check_token, "tracker-token");
         std::fs::remove_file(&cluster).unwrap();
 
         assert!(matches!(
@@ -546,6 +553,22 @@ cloud_api:
             Err(ConfigError::Parse { .. })
         ));
         std::fs::remove_file(invalid).unwrap();
+    }
+
+    #[test]
+    fn example_lists_the_toolbox_settings_without_credentials() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/haruki-tracker-configs.example.yaml"
+        );
+        let toolbox = load_from_file(path).unwrap().toolbox;
+        assert!(toolbox.base_url.is_empty());
+        // Unknown keys are ignored on load, so look at the file itself.
+        let raw: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for key in ["binding_check_token", "auth_proxy_secret", "authorization"] {
+            assert_eq!(raw["toolbox"][key].as_str(), Some(""), "{key}");
+        }
     }
 
     #[tokio::test]
