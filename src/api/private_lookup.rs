@@ -34,6 +34,11 @@ enum Lookup {
 
 const BINDING_CHECK_PATH: &str = "/internal/event-tracker/binding-check";
 
+/// For the whole exchange with Toolbox, either way. A private lookup waits for
+/// it, so a Toolbox that hangs has to become a 503.
+const TOOLBOX_TIMEOUT: Duration = Duration::from_secs(5);
+const TOOLBOX_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
 #[derive(Serialize)]
 struct BindingCheckRequest<'a> {
     identity_id: &'a str,
@@ -183,6 +188,8 @@ impl PrivateLookupVerifier {
 
         let client = reqwest::Client::builder()
             .redirect(authenticated_redirects())
+            .timeout(TOOLBOX_TIMEOUT)
+            .connect_timeout(TOOLBOX_CONNECT_TIMEOUT)
             .default_headers(headers)
             .build()
             .ok()?;
@@ -508,6 +515,40 @@ pub(crate) mod tests {
             assert!(matches!(err, PrivateLookupError::Forbidden));
         }
         assert!(toolbox.requests.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_toolbox_that_refuses_connections_or_hangs_is_an_upstream_failure() {
+        // Keep the HTTP client's TRACE lines out of the global logger another
+        // test installs.
+        let _quiet = tracing::dispatcher::set_default(&tracing::Dispatch::none());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let toolbox = FakeToolbox {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            requests: Arc::default(),
+        };
+        let hanging = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            stream.readable().await.unwrap();
+            // The question is here. From now on only timers can end the wait.
+            tokio::time::pause();
+            std::future::pending::<()>().await;
+        });
+        let verifier = toolbox.verifier();
+        let ask = || async {
+            tokio::time::timeout(
+                TOOLBOX_TIMEOUT * 2,
+                verifier.verify_bound_user("identity-1", None, SekaiServerRegion::Jp, "123456789"),
+            )
+            .await
+            .expect("the wait is bounded")
+        };
+        assert!(matches!(ask().await, Err(PrivateLookupError::Upstream)));
+
+        // Dropping the task closes the port.
+        hanging.abort();
+        assert!(hanging.await.unwrap_err().is_cancelled());
+        assert!(matches!(ask().await, Err(PrivateLookupError::Upstream)));
     }
 
     #[tokio::test]
