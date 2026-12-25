@@ -72,6 +72,9 @@ pub enum SekaiEventSpeedType {
     Daily,
 }
 
+/// Unit an event belongs to. Tracking never depends on it, so a value this
+/// build does not know becomes `Unknown`: rejecting it would fail the whole
+/// `events.json` and stop the region's tracker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SekaiUnit {
@@ -81,6 +84,9 @@ pub enum SekaiUnit {
     Street,
     ThemePark,
     SchoolRefusal,
+    Piapro,
+    #[serde(other)]
+    Unknown,
 }
 
 pub const SEKAI_EVENT_RANKING_LINES_NORMAL: &[i64] = &[
@@ -111,5 +117,22 @@ mod tests {
             assert_eq!(region.as_str(), raw.to_ascii_lowercase());
         }
         assert_eq!(SekaiServerRegion::parse("unknown"), None);
+    }
+
+    #[test]
+    fn units_parse_known_values_and_keep_unknown_ones_readable() {
+        for (raw, unit) in [
+            ("none", SekaiUnit::None),
+            ("light_sound", SekaiUnit::LightSound),
+            ("idol", SekaiUnit::Idol),
+            ("street", SekaiUnit::Street),
+            ("theme_park", SekaiUnit::ThemePark),
+            ("school_refusal", SekaiUnit::SchoolRefusal),
+            ("piapro", SekaiUnit::Piapro),
+            ("some_future_unit", SekaiUnit::Unknown),
+        ] {
+            let parsed: SekaiUnit = sonic_rs::from_str(&format!("\"{raw}\"")).unwrap();
+            assert_eq!(parsed, unit, "{raw}");
+        }
     }
 }
