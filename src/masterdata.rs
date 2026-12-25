@@ -110,7 +110,7 @@ impl EventDataParser {
 
     /// Returns one `WorldBloomChapterStatus` per `game_character_id` for
     /// the given `event_id`, skipping the `Finale` chapter (which is the
-    /// joint chapter, not a per-character one).
+    /// joint chapter, not a per-character one) and chapters of an unknown type.
     #[tracing::instrument(skip(self), fields(server = %self.server, event_id))]
     pub async fn get_world_bloom_character_statuses(
         &self,
@@ -131,7 +131,7 @@ impl EventDataParser {
             if chapter.event_id != event_id {
                 continue;
             }
-            if chapter.world_bloom_chapter_type == SekaiWorldBloomType::Finale {
+            if chapter.world_bloom_chapter_type != SekaiWorldBloomType::GameCharacter {
                 continue;
             }
             let status = if chapter.chapter_end_at <= now {

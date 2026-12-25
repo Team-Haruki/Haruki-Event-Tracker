@@ -340,6 +340,49 @@ async fn event_and_chapter_use_the_same_injected_time() {
 }
 
 #[tokio::test]
+async fn an_unknown_event_type_is_tracked_like_a_plain_event() {
+    let mut plain = Fixture::new(TrackerTuning::default());
+    let mut unknown = Fixture::new(TrackerTuning::default());
+    let path = unknown.root.join("events.json");
+    let events = std::fs::read_to_string(&path).unwrap();
+    assert!(events.contains(r#""marathon""#));
+    std::fs::write(
+        &path,
+        events.replace(r#""marathon""#, r#""some_future_type""#),
+    )
+    .unwrap();
+
+    // Running, settling, finalized.
+    for now in [1000, 1010, 1600, 2101] {
+        let expected = plain.tick(now).await;
+        assert_eq!(unknown.tick(now).await, expected, "at {now}");
+    }
+    assert!(unknown.io.state().flushes > 0);
+    assert_eq!(unknown.io.state().flushes, plain.io.state().flushes);
+}
+
+#[tokio::test]
+async fn a_world_bloom_chapter_of_an_unknown_type_is_left_out() {
+    let f = Fixture::new(TrackerTuning::default());
+    let path = f.root.join("events.json");
+    let events = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, events.replace("marathon", "world_bloom")).unwrap();
+    std::fs::write(f.root.join("worldBlooms.json"), br#"[
+        {"id":1,"eventId":1,"gameCharacterId":17,"chapterNo":1,"chapterStartAt":200,"aggregateAt":3000,"chapterEndAt":5000,"isSupplemental":false},
+        {"id":2,"eventId":1,"gameCharacterId":18,"worldBloomChapterType":"some_future_type","chapterNo":2,"chapterStartAt":200,"aggregateAt":3000,"chapterEndAt":5000,"isSupplemental":false}
+    ]"#).unwrap();
+
+    let snapshot = f
+        .daemon
+        .parser()
+        .current_event_with_clock(|| DateTime::from_timestamp_millis(201).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.chapter_statuses.keys().collect::<Vec<_>>(), [&17]);
+}
+
+#[tokio::test]
 async fn shutdown_retries_failed_chunk_and_rejects_late_ticks() {
     let mut f = Fixture::new(TrackerTuning {
         flush_interval_secs: 300,

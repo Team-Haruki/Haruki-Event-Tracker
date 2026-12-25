@@ -12,7 +12,9 @@ use std::collections::HashMap;
 
 use super::deps::TrackerDeps;
 use crate::masterdata::{EventDataParser, ParseError};
-use crate::model::enums::{SekaiEventStatus, SekaiEventType, SekaiServerRegion};
+use crate::model::enums::{
+    SekaiEventStatus, SekaiEventType, SekaiServerRegion, SekaiWorldBloomType,
+};
 use crate::model::event::{EventStatus, WorldBloomChapterStatus};
 use crate::tracker::base::{EventTrackerBase, TrackerError, TrackerTuning};
 
@@ -78,6 +80,7 @@ impl HarukiEventTracker {
         if let Some(previous) = self.inner.as_mut() {
             previous.flush_buffered_samples().await?;
         }
+        self.warn_about_unknown_types(event).await;
         let is_event_ended = event.event_status == SekaiEventStatus::Ended;
         let mut base = EventTrackerBase::with_deps(
             self.server,
@@ -91,6 +94,37 @@ impl HarukiEventTracker {
         base.init().await?;
         self.inner = Some(base);
         Ok(())
+    }
+
+    /// Says once per event which part of it this build leaves out.
+    async fn warn_about_unknown_types(&self, event: &EventStatus) {
+        let event_id = event.event_id;
+        match event.event_type {
+            SekaiEventType::Unknown => {
+                tracing::warn!(
+                    event_id,
+                    "unknown event type, tracking only the total ranking"
+                );
+            }
+            SekaiEventType::WorldBloom => {
+                let Ok(chapters) = self.parser.load_world_bloom_chapter_data().await else {
+                    return;
+                };
+                let skipped = chapters
+                    .iter()
+                    .filter(|c| c.event_id == event_id)
+                    .filter(|c| c.world_bloom_chapter_type == SekaiWorldBloomType::Unknown)
+                    .count();
+                if skipped > 0 {
+                    tracing::warn!(
+                        event_id,
+                        skipped,
+                        "World Bloom chapters of an unknown type are not tracked"
+                    );
+                }
+            }
+            SekaiEventType::Marathon | SekaiEventType::CheerfulCarnival => {}
+        }
     }
 
     /// Scheduler entry-point. One tracker tick. Logs errors instead of
