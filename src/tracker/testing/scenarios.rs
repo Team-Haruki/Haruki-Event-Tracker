@@ -363,23 +363,27 @@ async fn an_unknown_event_type_is_tracked_like_a_plain_event() {
 
 #[tokio::test]
 async fn a_world_bloom_chapter_of_an_unknown_type_is_left_out() {
-    let f = Fixture::new(TrackerTuning::default());
+    let mut f = Fixture::new(TrackerTuning::default());
     let path = f.root.join("events.json");
     let events = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, events.replace("marathon", "world_bloom")).unwrap();
     std::fs::write(f.root.join("worldBlooms.json"), br#"[
-        {"id":1,"eventId":1,"gameCharacterId":17,"chapterNo":1,"chapterStartAt":200,"aggregateAt":3000,"chapterEndAt":5000,"isSupplemental":false},
-        {"id":2,"eventId":1,"gameCharacterId":18,"worldBloomChapterType":"some_future_type","chapterNo":2,"chapterStartAt":200,"aggregateAt":3000,"chapterEndAt":5000,"isSupplemental":false}
+        {"id":1,"eventId":1,"gameCharacterId":17,"chapterNo":1,"chapterStartAt":200,"aggregateAt":1400000,"chapterEndAt":1450000,"isSupplemental":false},
+        {"id":2,"eventId":1,"gameCharacterId":18,"worldBloomChapterType":"some_future_type","chapterNo":2,"chapterStartAt":200,"aggregateAt":1400000,"chapterEndAt":1450000,"isSupplemental":false}
     ]"#).unwrap();
 
     let snapshot = f
         .daemon
         .parser()
-        .current_event_with_clock(|| DateTime::from_timestamp_millis(201).unwrap())
+        .current_event_with_clock(|| DateTime::from_timestamp(1000, 0).unwrap())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(snapshot.chapter_statuses.keys().collect::<Vec<_>>(), [&17]);
+
+    // The rest of the event is still tracked.
+    assert!(f.tick(1000).await.contains(&Fetch(1)));
+    assert_eq!(f.io.state().flushes, 1);
 }
 
 #[tokio::test]
