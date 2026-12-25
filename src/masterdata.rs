@@ -406,6 +406,53 @@ mod tests {
         let _ = std::fs::remove_dir(dir);
     }
 
+    #[tokio::test]
+    async fn an_event_with_a_new_unit_does_not_hide_the_current_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "haruki-parser-new-unit-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = Utc::now().timestamp_millis();
+        let entry = |id: i64, unit: &str, start: i64| {
+            let aggregate = start + 600_000;
+            let closed = start + 1_200_000;
+            format!(
+                r#"{{
+                    "id": {id},
+                    "eventType": "marathon",
+                    "name": "Smoke",
+                    "assetbundleName": "smoke",
+                    "bgmAssetbundleName": "smoke_bgm",
+                    "eventOnlyComponentDisplayStartAt": {start},
+                    "startAt": {start},
+                    "aggregateAt": {aggregate},
+                    "rankingAnnounceAt": {aggregate},
+                    "distributionStartAt": {start},
+                    "eventOnlyComponentDisplayEndAt": {closed},
+                    "closedAt": {closed},
+                    "distributionEndAt": {closed},
+                    "unit": "{unit}"
+                }}"#
+            )
+        };
+        let current = entry(230, "none", now - 60_000);
+        for unit in ["piapro", "some_future_unit"] {
+            let upcoming = entry(231, unit, now + 86_400_000);
+            std::fs::write(dir.join("events.json"), format!("[{current},{upcoming}]")).unwrap();
+
+            let uri = format!("file://{}", dir.display());
+            let parser = EventDataParser::new(SekaiServerRegion::Jp, uri).unwrap();
+            let event = parser.get_current_event_status().await.unwrap().unwrap();
+
+            assert_eq!(event.event_id, 230, "{unit}");
+            assert_eq!(event.event_status, SekaiEventStatus::Ongoing, "{unit}");
+        }
+
+        let _ = std::fs::remove_file(dir.join("events.json"));
+        let _ = std::fs::remove_dir(dir);
+    }
+
     #[test]
     fn remain_under_hour() {
         assert_eq!(
