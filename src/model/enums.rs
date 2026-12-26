@@ -46,6 +46,9 @@ pub enum SekaiEventType {
     Marathon,
     CheerfulCarnival,
     WorldBloom,
+    /// A type this build does not know. Only its total ranking is tracked.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -53,6 +56,9 @@ pub enum SekaiEventType {
 pub enum SekaiWorldBloomType {
     GameCharacter,
     Finale,
+    /// A type this build does not know. The chapter is not tracked.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
