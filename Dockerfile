@@ -1,5 +1,5 @@
 # ── Build stages (cargo-chef: dependencies are cooked in their own cached layer) ──
-FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100.0-alpine AS chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-alpine AS chef
 
 RUN apk add --no-cache \
     musl-dev gcc g++ cmake make perl pkgconfig linux-headers
